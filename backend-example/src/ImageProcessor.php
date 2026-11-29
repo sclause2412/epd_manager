@@ -1,7 +1,12 @@
 <?php
+
+declare(strict_types=1);
+
 namespace App;
 
-class ImageProcessor
+use RuntimeException;
+
+final class ImageProcessor
 {
     private const HEADER_SIZE = 5;
 
@@ -24,16 +29,16 @@ class ImageProcessor
     ): void {
         $image = @imagecreatefrompng($pngPath);
         if ($image === false) {
-            throw new \RuntimeException('Could not read generated PNG');
+            throw new RuntimeException('Could not read generated PNG');
         }
         if (imagesx($image) !== $width || imagesy($image) !== $height) {
-            throw new \RuntimeException('Generated PNG has the wrong dimensions');
+            throw new RuntimeException('Generated PNG has the wrong dimensions');
         }
         if ($width < 1 || $height < 1 || $width > 65535 || $height > 65535) {
-            throw new \RuntimeException('Invalid EPD2 dimensions');
+            throw new RuntimeException('Invalid EPD2 dimensions');
         }
         if (count($colors) < 1 || count($colors) > 255) {
-            throw new \RuntimeException('Invalid EPD2 color count');
+            throw new RuntimeException('Invalid EPD2 color count');
         }
 
         $planeSize = self::planeSize($width, $height);
@@ -45,12 +50,12 @@ class ImageProcessor
         for ($y = 0; $y < $height; $y++) {
             for ($x = 0; $x < $width; $x++) {
                 $rgb = imagecolorat($image, $x, $y);
-                $r = ($rgb >> 16) & 0xff;
-                $g = ($rgb >> 8) & 0xff;
-                $b = $rgb & 0xff;
+                $r = ($rgb >> 16) & 0xFF;
+                $g = ($rgb >> 8) & 0xFF;
+                $b = $rgb & 0xFF;
 
                 $matchedColor = $this->nearestColor($r, $g, $b);
-                if ($matchedColor === 'white' || !isset($planes[$matchedColor])) {
+                if ($matchedColor === 'white' || ! isset($planes[$matchedColor])) {
                     continue;
                 }
 
@@ -62,16 +67,16 @@ class ImageProcessor
         }
 
         $header = pack('nnC', $width, $height, count($colors));
-        $binary = $header . implode('', array_map(
-            static fn(string $color): string => $planes[$color],
+        $binary = $header.implode('', array_map(
+            static fn (string $color): string => $planes[$color],
             $colors
         ));
         $expectedSize = self::totalSize($width, $height, count($colors));
         if (strlen($binary) !== $expectedSize) {
-            throw new \RuntimeException('Generated EPD file has an invalid size');
+            throw new RuntimeException('Generated EPD file has an invalid size');
         }
         if (file_put_contents($epdPath, $binary) !== $expectedSize) {
-            throw new \RuntimeException('Could not write generated EPD file');
+            throw new RuntimeException('Could not write generated EPD file');
         }
     }
 
@@ -92,6 +97,7 @@ class ImageProcessor
                 $best = $name;
             }
         }
+
         return $best;
     }
 }

@@ -1,8 +1,6 @@
 # EPD Manager
 
 > [!IMPORTANT]
-> This is currently just a placeholder with the default code style rules and instructions to build the tool.
->
 > All development is done in the development branch. The information in CONTRIBUTING.md is already for the final version. Contribution is possible via PRs based on the development branch.
 
 EPD Manager is a CMS application for e-paper displays. This tool provides:
@@ -90,6 +88,20 @@ See `.env.example` for the complete list of environment variables.
 - `/settings/profile` — authenticated profile settings
 - `/settings/appearance` — appearance preferences
 - `/settings/security` — authenticated security, passkey, and two-factor settings
+- `/contents` — content overview for authorized users
+- `/contents/{content}/editor` — content editor
+- `/setup` — setup overview for assigned contents
+
+## EPD2 Display API
+
+Create and manage display API keys in the application database. The key may be sent
+through the `X-API-Key` header or in `API_KEY`/`api_key` for POST requests.
+
+- `GET|POST /api/display/current` — return EPD2 metadata and a response ID
+- `GET|POST /api/display/image` — return the matching binary EPD2 body
+
+Display profiles and logical colors are stored in the database. Supported example
+logical colors are `white`, `black`, `red`, and `yellow`.
 
 ## Scheduled Tasks
 

@@ -35,6 +35,12 @@ final class UserFactory extends Factory
             'two_factor_secret' => null,
             'two_factor_recovery_codes' => null,
             'two_factor_confirmed_at' => null,
+            'is_active' => true,
+            'permission_admin' => false,
+            'permission_create' => false,
+            'permission_edit' => false,
+            'permission_delete' => false,
+            'permission_setup' => false,
         ];
     }
 

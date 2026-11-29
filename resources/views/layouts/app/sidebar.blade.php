@@ -19,22 +19,30 @@
                     wire:navigate>
                     {{ __('Dashboard') }}
                 </flux:sidebar.item>
+                @php($navigationUser = auth()->user())
+                @if (
+                    $navigationUser instanceof App\Models\User &&
+                        ($navigationUser->permission_admin ||
+                            $navigationUser->permission_edit ||
+                            $navigationUser->permission_delete ||
+                            $navigationUser->permission_setup))
+                    <flux:sidebar.item icon="rectangle-stack" :href="route('contents.index')"
+                        :current="request()->routeIs('contents.*')" wire:navigate>
+                        {{ __('Contents') }}
+                    </flux:sidebar.item>
+                @endif
+                @if (
+                    $navigationUser instanceof App\Models\User &&
+                        ($navigationUser->permission_admin || $navigationUser->permission_setup))
+                    <flux:sidebar.item icon="information-circle" :href="route('setup')"
+                        :current="request()->routeIs('setup')" wire:navigate>
+                        {{ __('Setup') }}
+                    </flux:sidebar.item>
+                @endif
             </flux:sidebar.group>
         </flux:sidebar.nav>
 
         <flux:spacer />
-
-        <flux:sidebar.nav>
-            <flux:sidebar.item icon="folder-git-2" href="https://github.com/laravel/livewire-starter-kit"
-                target="_blank">
-                {{ __('Repository') }}
-            </flux:sidebar.item>
-
-            <flux:sidebar.item icon="book-open-text" href="https://laravel.com/docs/starter-kits#livewire"
-                target="_blank">
-                {{ __('Documentation') }}
-            </flux:sidebar.item>
-        </flux:sidebar.nav>
 
         <x-desktop-user-menu class="hidden lg:block" :name="auth()->user()->name" />
     </flux:sidebar>

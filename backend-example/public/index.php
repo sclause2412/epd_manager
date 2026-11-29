@@ -1,11 +1,13 @@
 <?php
-declare(strict_types=1);
 
-if (!class_exists('App\ImageProcessor')) {
-    require_once __DIR__ . '/../src/ImageProcessor.php';
+declare(strict_types=1);
+use App\ImageProcessor;
+
+if (! class_exists('App\ImageProcessor')) {
+    require_once __DIR__.'/../src/ImageProcessor.php';
 }
 
-$config = require __DIR__ . '/../config.php';
+$config = require __DIR__.'/../config.php';
 
 function sendJson(array $data, int $status = 200): void
 {
@@ -24,10 +26,10 @@ function requireApiKey(array $config): void
     }
 
     if (
-        !is_string($expected)
+        ! is_string($expected)
         || $expected === ''
-        || !is_string($provided)
-        || !hash_equals($expected, $provided)
+        || ! is_string($provided)
+        || ! hash_equals($expected, $provided)
     ) {
         sendJson(['error' => 'Forbidden'], 403);
     }
@@ -45,6 +47,7 @@ function parameter(array $post, array $get, array $names): ?string
             return $get[$name];
         }
     }
+
     return null;
 }
 
@@ -137,7 +140,7 @@ function createExampleImage(
     drawCenteredText($image, $weekday, $weekdayColor, $weekdayScale, $weekdayY);
     drawCenteredText($image, $date, $dateColor, $dateScale, $dateY);
 
-    if (!imagepng($image, $path)) {
+    if (! imagepng($image, $path)) {
         imagedestroy($image);
         throw new RuntimeException('Could not write example PNG');
     }
@@ -147,7 +150,7 @@ function createExampleImage(
 function validateEpd2(string $path, int $width, int $height, int $colorCount): void
 {
     $size = filesize($path);
-    $expected = App\ImageProcessor::totalSize($width, $height, $colorCount);
+    $expected = ImageProcessor::totalSize($width, $height, $colorCount);
     if ($size !== $expected) {
         throw new RuntimeException('Generated EPD file has an invalid size');
     }
@@ -174,7 +177,7 @@ function validateEpd2(string $path, int $width, int $height, int $colorCount): v
 
 function ensureCacheDirectory(string $directory): void
 {
-    if (!is_dir($directory) && !mkdir($directory, 0777, true) && !is_dir($directory)) {
+    if (! is_dir($directory) && ! mkdir($directory, 0777, true) && ! is_dir($directory)) {
         throw new RuntimeException('Could not create cache directory');
     }
 }
@@ -185,7 +188,7 @@ function safeBaseName(string $value): string
 }
 
 function ensureExampleImage(
-    App\ImageProcessor $processor,
+    ImageProcessor $processor,
     array $config,
     int $contentId,
     int $width,
@@ -196,14 +199,15 @@ function ensureExampleImage(
     ensureCacheDirectory($cacheDirectory);
     $today = date('Y-m-d');
     $colorKey = hash('sha256', implode('|', $colors));
-    $baseName = 'epd2-' . $contentId . '-' . $width . 'x' . $height . '-'
-        . substr($colorKey, 0, 16) . '-' . $today;
-    $pngPath = $cacheDirectory . '/' . safeBaseName($baseName) . '.png';
-    $epdPath = $cacheDirectory . '/' . safeBaseName($baseName) . '.epd';
+    $baseName = 'epd2-'.$contentId.'-'.$width.'x'.$height.'-'
+        .substr($colorKey, 0, 16).'-'.$today;
+    $pngPath = $cacheDirectory.'/'.safeBaseName($baseName).'.png';
+    $epdPath = $cacheDirectory.'/'.safeBaseName($baseName).'.epd';
 
     if (is_file($epdPath)) {
         try {
             validateEpd2($epdPath, $width, $height, count($colors));
+
             return ['png' => $pngPath, 'epd' => $epdPath];
         } catch (RuntimeException) {
             // Regenerate an invalid cache entry.
@@ -211,15 +215,15 @@ function ensureExampleImage(
     }
 
     $suffix = bin2hex(random_bytes(6));
-    $temporaryPng = $cacheDirectory . '/' . safeBaseName($baseName) . '-' . $suffix . '.tmp.png';
-    $temporaryEpd = $cacheDirectory . '/' . safeBaseName($baseName) . '-' . $suffix . '.tmp.epd';
+    $temporaryPng = $cacheDirectory.'/'.safeBaseName($baseName).'-'.$suffix.'.tmp.png';
+    $temporaryEpd = $cacheDirectory.'/'.safeBaseName($baseName).'-'.$suffix.'.tmp.epd';
 
     try {
         createExampleImage($temporaryPng, $contentId, $width, $height, $colors);
         $processor->process($temporaryPng, $temporaryEpd, $width, $height, $colors);
         validateEpd2($temporaryEpd, $width, $height, count($colors));
 
-        if (!rename($temporaryPng, $pngPath) || !rename($temporaryEpd, $epdPath)) {
+        if (! rename($temporaryPng, $pngPath) || ! rename($temporaryEpd, $epdPath)) {
             throw new RuntimeException('Could not publish image cache files');
         }
     } finally {
@@ -240,25 +244,26 @@ function hashFile(string $path): string
         throw new RuntimeException('Could not open generated EPD file');
     }
     $context = hash_init('sha256');
-    if (!hash_update_stream($context, $handle)) {
+    if (! hash_update_stream($context, $handle)) {
         fclose($handle);
         throw new RuntimeException('Could not hash generated EPD file');
     }
     fclose($handle);
+
     return hash_final($context);
 }
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 $requestUri = $_SERVER['REQUEST_URI'] ?? '/';
 $path = parse_url($requestUri, PHP_URL_PATH);
-if (!is_string($path)) {
+if (! is_string($path)) {
     $path = '/';
 }
 $post = $_POST;
 $get = $_GET;
-$processor = new App\ImageProcessor();
+$processor = new ImageProcessor;
 
-if (!in_array($method, ['GET', 'POST'], true)) {
+if (! in_array($method, ['GET', 'POST'], true)) {
     http_response_code(405);
     header('Allow: GET, POST');
     header('Content-Type: application/json');
@@ -276,11 +281,11 @@ if ($path === '/api/display/current') {
 
     if (
         $contentValue === null
-        || !preg_match('/^(0|[1-9][0-9]*)$/', $contentValue)
+        || ! preg_match('/^(0|[1-9][0-9]*)$/', $contentValue)
         || $widthValue === null
-        || !preg_match('/^[1-9][0-9]*$/', $widthValue)
+        || ! preg_match('/^[1-9][0-9]*$/', $widthValue)
         || $heightValue === null
-        || !preg_match('/^[1-9][0-9]*$/', $heightValue)
+        || ! preg_match('/^[1-9][0-9]*$/', $heightValue)
         || $colorsValue === null
     ) {
         sendJson(['error' => 'Bad Request'], 400);
@@ -289,7 +294,7 @@ if ($path === '/api/display/current') {
     $contentId = (int) $contentValue;
     $width = (int) $widthValue;
     $height = (int) $heightValue;
-    if (!in_array($contentId, [0, 1], true)) {
+    if (! in_array($contentId, [0, 1], true)) {
         sendJson(['error' => 'Not Found'], 404);
     }
     if ($width > 65535 || $height > 65535) {
@@ -303,7 +308,7 @@ if ($path === '/api/display/current') {
             break;
         }
     }
-    if (!$supportedDisplay) {
+    if (! $supportedDisplay) {
         sendJson(['error' => 'Bad Request'], 400);
     }
 
@@ -313,7 +318,7 @@ if ($path === '/api/display/current') {
         if ($colorName === '' || in_array($colorName, $colors, true)) {
             sendJson(['error' => 'Bad Request'], 400);
         }
-        if (!in_array($colorName, $config['supported_colors'] ?? [], true)) {
+        if (! in_array($colorName, $config['supported_colors'] ?? [], true)) {
             sendJson(['error' => 'Bad Request'], 400);
         }
         $colors[] = $colorName;
@@ -321,15 +326,15 @@ if ($path === '/api/display/current') {
     if (count($colors) > 255) {
         sendJson(['error' => 'Bad Request'], 400);
     }
-    if (count($colors) === 1 && !in_array($colors[0], ['black', 'red'], true)) {
+    if (count($colors) === 1 && ! in_array($colors[0], ['black', 'red'], true)) {
         sendJson(['error' => 'Bad Request'], 400);
     }
 
     $canonicalColors = implode('|', $colors);
-    $canonical = 'content_id=' . $contentId
-        . '|width=' . $width
-        . '|height=' . $height
-        . '|colors=' . $canonicalColors;
+    $canonical = 'content_id='.$contentId
+        .'|width='.$width
+        .'|height='.$height
+        .'|colors='.$canonicalColors;
     $responseId = hash('sha256', $canonical);
 
     try {
@@ -337,13 +342,13 @@ if ($path === '/api/display/current') {
         validateEpd2($cache['epd'], $width, $height, count($colors));
         $hash = hashFile($cache['epd']);
         $size = filesize($cache['epd']);
-        if (!is_int($size)) {
+        if (! is_int($size)) {
             throw new RuntimeException('Could not determine generated EPD size');
         }
 
-        $mappingDirectory = $config['cache_dir'] . '/responses';
+        $mappingDirectory = $config['cache_dir'].'/responses';
         ensureCacheDirectory($mappingDirectory);
-        $mappingPath = $mappingDirectory . '/' . $responseId . '.json';
+        $mappingPath = $mappingDirectory.'/'.$responseId.'.json';
         $mapping = [
             'response_id' => $responseId,
             'content_id' => $contentId,
@@ -352,10 +357,10 @@ if ($path === '/api/display/current') {
             'colors' => $colors,
             'epd_file' => basename($cache['epd']),
         ];
-        $temporaryMapping = $mappingPath . '.' . bin2hex(random_bytes(6)) . '.tmp';
+        $temporaryMapping = $mappingPath.'.'.bin2hex(random_bytes(6)).'.tmp';
         if (
             file_put_contents($temporaryMapping, json_encode($mapping, JSON_UNESCAPED_SLASHES)) === false
-            || !rename($temporaryMapping, $mappingPath)
+            || ! rename($temporaryMapping, $mappingPath)
         ) {
             if (is_file($temporaryMapping)) {
                 unlink($temporaryMapping);
@@ -384,25 +389,25 @@ if ($path === '/api/display/image') {
     $responseId = parameter($post, $get, ['RESPONSE_ID', 'response_id']);
     if (
         $responseId === null
-        || !preg_match('/^[a-f0-9]{64}$/', $responseId)
+        || ! preg_match('/^[a-f0-9]{64}$/', $responseId)
     ) {
         sendJson(['error' => 'Not Found'], 404);
     }
 
-    $mappingDirectory = $config['cache_dir'] . '/responses';
-    $mappingPath = $mappingDirectory . '/' . $responseId . '.json';
-    if (!is_file($mappingPath)) {
+    $mappingDirectory = $config['cache_dir'].'/responses';
+    $mappingPath = $mappingDirectory.'/'.$responseId.'.json';
+    if (! is_file($mappingPath)) {
         sendJson(['error' => 'Not Found'], 404);
     }
 
     $mapping = json_decode((string) file_get_contents($mappingPath), true);
     if (
-        !is_array($mapping)
+        ! is_array($mapping)
         || ($mapping['response_id'] ?? null) !== $responseId
-        || !is_string($mapping['epd_file'] ?? null)
-        || !is_int($mapping['width'] ?? null)
-        || !is_int($mapping['height'] ?? null)
-        || !is_array($mapping['colors'] ?? null)
+        || ! is_string($mapping['epd_file'] ?? null)
+        || ! is_int($mapping['width'] ?? null)
+        || ! is_int($mapping['height'] ?? null)
+        || ! is_array($mapping['colors'] ?? null)
         || count($mapping['colors']) < 1
         || count($mapping['colors']) > 255
     ) {
@@ -410,8 +415,8 @@ if ($path === '/api/display/image') {
     }
 
     $epdFile = basename($mapping['epd_file']);
-    $epdPath = $config['cache_dir'] . '/' . $epdFile;
-    if (!is_file($epdPath)) {
+    $epdPath = $config['cache_dir'].'/'.$epdFile;
+    if (! is_file($epdPath)) {
         sendJson(['error' => 'Not Found'], 404);
     }
     try {
@@ -423,7 +428,7 @@ if ($path === '/api/display/image') {
         );
         $hash = hashFile($epdPath);
         $size = filesize($epdPath);
-        if (!is_int($size)) {
+        if (! is_int($size)) {
             throw new RuntimeException('Could not determine EPD size');
         }
     } catch (RuntimeException $exception) {
@@ -431,7 +436,7 @@ if ($path === '/api/display/image') {
         sendJson(['error' => 'Internal Server Error'], 500);
     }
 
-    $etag = '"' . $hash . '"';
+    $etag = '"'.$hash.'"';
     $matches = false;
     foreach (explode(',', $_SERVER['HTTP_IF_NONE_MATCH'] ?? '') as $candidate) {
         $candidate = trim($candidate);
@@ -441,7 +446,7 @@ if ($path === '/api/display/image') {
         }
     }
 
-    header('ETag: ' . $etag);
+    header('ETag: '.$etag);
     if ($matches) {
         http_response_code(304);
         exit;
@@ -452,7 +457,7 @@ if ($path === '/api/display/image') {
         sendJson(['error' => 'Internal Server Error'], 500);
     }
     header('Content-Type: application/octet-stream');
-    header('Content-Length: ' . $size);
+    header('Content-Length: '.$size);
     fpassthru($handle);
     fclose($handle);
     exit;
