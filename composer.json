@@ -19,8 +19,12 @@
         "livewire/livewire": "^4.1"
     },
     "require-dev": {
+        "barryvdh/laravel-ide-helper": "^3.8",
+        "calebdw/larastan-livewire": "^2.6",
+        "driftingly/rector-laravel": "^2.7",
         "fakerphp/faker": "^1.24",
-        "larastan/larastan": "^3.9",
+        "fruitcake/laravel-debugbar": "^4.4",
+        "larastan/larastan": "^3.15",
         "laravel/boost": "^2.2",
         "laravel/pail": "^1.2.5",
         "laravel/pao": "^1.0.6",
@@ -28,8 +32,11 @@
         "laravel/sail": "^1.53",
         "mockery/mockery": "^1.6",
         "nunomaduro/collision": "^8.9.3",
+        "peckphp/peck": "^0.3.0",
         "pestphp/pest": "^5.3",
-        "pestphp/pest-plugin-laravel": "^5.0"
+        "pestphp/pest-plugin-laravel": "^5.0",
+        "pestphp/pest-plugin-type-coverage": "^5.1",
+        "phpstan/phpstan": "^2.3"
     },
     "autoload": {
         "psr-4": {
@@ -57,10 +64,14 @@
             "@php artisan dev"
         ],
         "lint": [
-            "pint --parallel"
+            "@rector",
+            "@php artisan format:run"
         ],
         "lint:check": [
-            "pint --parallel --test"
+            "@php artisan format:check"
+        ],
+        "rector": [
+            "rector"
         ],
         "ci:check": [
             "Composer\\Config::disableProcessTimeout",
@@ -71,9 +82,26 @@
         ],
         "test": [
             "@php artisan config:clear --ansi",
+            "@test:rector",
             "@lint:check",
-            "@types:check",
-            "@php artisan test"
+            "@test:coverage",
+            "@test:type-coverage",
+            "@test:phpstan"
+        ],
+        "test:phpstan": [
+            "phpstan"
+        ],
+        "test:rector": [
+            "rector --dry-run"
+        ],
+        "test:unit": [
+            "pest --parallel"
+        ],
+        "test:type-coverage": [
+            "pest --type-coverage --min=100 --parallel"
+        ],
+        "test:coverage": [
+            "pest --coverage --min=100 --parallel"
         ],
         "post-autoload-dump": [
             "Illuminate\\Foundation\\ComposerScripts::postAutoloadDump",

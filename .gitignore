@@ -39,3 +39,8 @@ yarn-error.log
 /opencode.json
 /opencode.jsonc
 /.ddev
+/storage/phpstan
+/storage/debugbar
+.phpstorm.meta.php
+_ide_helper.php
+_ide_helper_models.php

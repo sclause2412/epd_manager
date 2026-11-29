@@ -1,6 +1,7 @@
 includes:
     - vendor/larastan/larastan/extension.neon
     - vendor/nesbot/carbon/extension.neon
+    - vendor/calebdw/larastan-livewire/extension.neon
 
 parameters:
     paths:
@@ -9,5 +10,18 @@ parameters:
         - config/
         - database/
         - routes/
+        - resources/views
 
-    level: 7
+    level: max
+
+    tmpDir: storage/phpstan
+
+    parallel:
+        maximumNumberOfProcesses: 8
+
+    excludePaths:
+        analyse:
+            - vendor/*
+            - storage/*
+            - bootstrap/cache/*
+            - resources/views/flux/*

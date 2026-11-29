@@ -1,0 +1,22 @@
+{
+    "plugins": ["@shufo/prettier-plugin-blade"],
+    "overrides": [
+        {
+            "files": ["*.blade.php"],
+            "options": {
+                "parser": "blade",
+                "printWidth": 120,
+                "tabWidth": 4,
+                "useTabs": false,
+                "sortTailwindcssClasses": true,
+                "sortHtmlAttributes": "none",
+                "noPhpSyntaxCheck": true,
+                "singleQuote": true,
+                "trailingComma": "none",
+                "bracketSpacing": true,
+                "wrapAttributes": "auto",
+                "endOfLine": "lf"
+            }
+        }
+    ]
+}

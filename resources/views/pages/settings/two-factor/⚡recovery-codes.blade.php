@@ -1,10 +1,14 @@
 <?php
 
+use App\Models\User;
+use Illuminate\Support\Facades\Auth;
 use Laravel\Fortify\Actions\GenerateNewRecoveryCodes;
 use Livewire\Attributes\Locked;
 use Livewire\Component;
 
-new class extends Component {
+new class extends Component
+{
+    /** @var list<string> */
     #[Locked]
     public array $recoveryCodes = [];
 
@@ -21,7 +25,13 @@ new class extends Component {
      */
     public function regenerateRecoveryCodes(GenerateNewRecoveryCodes $generateNewRecoveryCodes): void
     {
-        $generateNewRecoveryCodes(auth()->user());
+        $user = Auth::user();
+
+        if (! $user instanceof User) {
+            return;
+        }
+
+        $generateNewRecoveryCodes($user);
 
         $this->loadRecoveryCodes();
     }
@@ -33,9 +43,37 @@ new class extends Component {
     {
         $user = auth()->user();
 
-        if ($user->hasEnabledTwoFactorAuthentication() && $user->two_factor_recovery_codes) {
+        if ($user instanceof User && $user->hasEnabledTwoFactorAuthentication() && $user->two_factor_recovery_codes) {
             try {
-                $this->recoveryCodes = json_decode(decrypt($user->two_factor_recovery_codes), true);
+                $decrypted = decrypt($user->two_factor_recovery_codes);
+
+                if (! is_string($decrypted)) {
+                    $this->recoveryCodes = [];
+
+                    return;
+                }
+
+                $codes = json_decode($decrypted, true);
+
+                if (! is_array($codes)) {
+                    $this->recoveryCodes = [];
+
+                    return;
+                }
+
+                $recoveryCodes = [];
+
+                foreach ($codes as $code) {
+                    if (! is_string($code)) {
+                        $this->recoveryCodes = [];
+
+                        return;
+                    }
+
+                    $recoveryCodes[] = $code;
+                }
+
+                $this->recoveryCodes = $recoveryCodes;
             } catch (Exception) {
                 $this->addError('recoveryCodes', 'Failed to load recovery codes');
 
@@ -45,14 +83,11 @@ new class extends Component {
     }
 }; ?>
 
-<div
-    class="py-6 space-y-6 border shadow-sm rounded-xl border-zinc-200 dark:border-white/10"
-    wire:cloak
-    x-data="{ showRecoveryCodes: false }"
->
-    <div class="px-6 space-y-2">
+<div class="space-y-6 rounded-xl border border-zinc-200 py-6 shadow-sm dark:border-white/10" wire:cloak
+    x-data="{ showRecoveryCodes: false }">
+    <div class="space-y-2 px-6">
         <div class="flex items-center gap-2">
-            <flux:icon.lock-closed variant="outline" class="size-4"/>
+            <flux:icon.lock-closed variant="outline" class="size-4" />
             <flux:heading size="lg" level="3">{{ __('2FA recovery codes') }}</flux:heading>
         </div>
         <flux:text variant="subtle">
@@ -62,67 +97,37 @@ new class extends Component {
 
     <div class="px-6">
         <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <flux:button
-                x-show="!showRecoveryCodes"
-                icon="eye"
-                icon:variant="outline"
-                variant="primary"
-                wire:click="viewRecoveryCodes"
-                @click="showRecoveryCodes = true;"
-                aria-expanded="false"
-                aria-controls="recovery-codes-section"
-            >
+            <flux:button x-show="!showRecoveryCodes" icon="eye" icon:variant="outline" variant="primary"
+                wire:click="viewRecoveryCodes" @click="showRecoveryCodes = true;" aria-expanded="false"
+                aria-controls="recovery-codes-section">
                 {{ __('View recovery codes') }}
             </flux:button>
 
-            <flux:button
-                x-show="showRecoveryCodes"
-                icon="eye-slash"
-                icon:variant="outline"
-                variant="primary"
-                @click="showRecoveryCodes = false"
-                aria-expanded="true"
-                aria-controls="recovery-codes-section"
-            >
+            <flux:button x-show="showRecoveryCodes" icon="eye-slash" icon:variant="outline" variant="primary"
+                @click="showRecoveryCodes = false" aria-expanded="true" aria-controls="recovery-codes-section">
                 {{ __('Hide recovery codes') }}
             </flux:button>
 
             @if (filled($recoveryCodes))
-                <flux:button
-                    x-show="showRecoveryCodes"
-                    icon="arrow-path"
-                    variant="filled"
-                    wire:click="regenerateRecoveryCodes"
-                >
+                <flux:button x-show="showRecoveryCodes" icon="arrow-path" variant="filled"
+                    wire:click="regenerateRecoveryCodes">
                     {{ __('Regenerate codes') }}
                 </flux:button>
             @endif
         </div>
 
-        <div
-            x-show="showRecoveryCodes"
-            x-transition
-            id="recovery-codes-section"
-            class="relative overflow-hidden"
-            x-bind:aria-hidden="!showRecoveryCodes"
-        >
+        <div x-show="showRecoveryCodes" x-transition id="recovery-codes-section" class="relative overflow-hidden"
+            x-bind:aria-hidden="!showRecoveryCodes">
             <div class="mt-3 space-y-3">
                 @error('recoveryCodes')
-                    <flux:callout variant="danger" icon="x-circle" heading="{{$message}}"/>
+                    <flux:callout variant="danger" icon="x-circle" heading="{{ $message }}" />
                 @enderror
 
                 @if (filled($recoveryCodes))
-                    <div
-                        class="grid gap-1 p-4 font-mono text-sm rounded-lg bg-zinc-100 dark:bg-white/5"
-                        role="list"
-                        aria-label="{{ __('Recovery codes') }}"
-                    >
-                        @foreach($recoveryCodes as $code)
-                            <div
-                                role="listitem"
-                                class="select-text"
-                                wire:loading.class="opacity-50 animate-pulse"
-                            >
+                    <div class="grid gap-1 rounded-lg bg-zinc-100 p-4 font-mono text-sm dark:bg-white/5" role="list"
+                        aria-label="{{ __('Recovery codes') }}">
+                        @foreach ($recoveryCodes as $code)
+                            <div role="listitem" class="select-text" wire:loading.class="opacity-50 animate-pulse">
                                 {{ $code }}
                             </div>
                         @endforeach

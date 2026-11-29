@@ -6,6 +6,11 @@
         "build": "vp build",
         "dev": "vp dev"
     },
+    "devDependencies": {
+        "@shufo/prettier-plugin-blade": "^1.16.3",
+        "autoprefixer": "^10.7.1",
+        "prettier": "^3.10.1"
+    },
     "dependencies": {
         "@laravel/passkeys": "^0.2.0",
         "@tailwindcss/vite": "^4.1.11",
