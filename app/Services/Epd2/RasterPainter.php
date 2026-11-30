@@ -1,0 +1,28 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Services\Epd2;
+
+interface RasterPainter
+{
+    public function canvas(int $width, int $height, bool $transparent): RasterImage;
+
+    public function readPng(string $path): RasterImage;
+
+    public function line(RasterImage $image, int $x1, int $y1, int $x2, int $y2, string $color, int $width = 1): void;
+
+    /**
+     * @param  array<int, int>  $points
+     */
+    public function shape(RasterImage $image, string $shape, string $fill, string $stroke, int $strokeWidth, array $points): void;
+
+    public function text(RasterImage $image, string $text, int $x, int $baseline, string $fontPath, int $fontSize, string $color): void;
+
+    public function bitmapText(string $text, string $color): RasterImage;
+
+    /**
+     * @return array{left: int, right: int, top: int, bottom: int}
+     */
+    public function textBounds(string $text, string $fontPath, int $fontSize): array;
+}

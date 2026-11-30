@@ -137,9 +137,15 @@ new #[Title('Content')] class extends Component
                 @endif
             </div>
             @can('update', $this->content)
-                <flux:button href="{{ route('contents.editor', $this->content) }}" wire:navigate icon="pencil-square">
-                    {{ __('Editor') }}
-                </flux:button>
+                <div class="flex flex-wrap gap-2">
+                    <flux:button href="{{ route('contents.editor', $this->content) }}" wire:navigate icon="pencil-square">
+                        {{ __('Editor') }}
+                    </flux:button>
+                    <flux:button variant="outline" href="{{ route('contents.settings', $this->content) }}" wire:navigate
+                        icon="cog-6-tooth">
+                        {{ __('Settings') }}
+                    </flux:button>
+                </div>
             @endcan
         </div>
 

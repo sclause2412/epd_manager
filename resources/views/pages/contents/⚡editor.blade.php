@@ -2,354 +2,1088 @@
 
 use App\Models\Content;
 use App\Models\User;
-use App\Support\ContentDimensionValidator;
+use App\Services\Epd2\ContentLayoutRenderer;
+use App\Services\Epd2\ManagedFontCatalog;
+use App\Services\Epd2\PreviewImageStore;
+use App\Support\LogicalColors;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
+use Illuminate\Validation\Rule;
 use Livewire\Attributes\Locked;
 use Livewire\Attributes\Title;
 use Livewire\Component;
 
 new #[Title('Content editor')] class extends Component
 {
+    private const ELEMENT_TYPES = [
+        'text' => 'Fixed text',
+        'datetime' => 'Date and time (not ready)',
+        'news' => 'News (not ready)',
+        'weather' => 'Weather (not ready)',
+        'calendar' => 'Calendar (not ready)',
+        'image' => 'Image (not ready)',
+        'shape' => 'Shape (not ready)',
+        'icon' => 'Lucide icon (not ready)',
+        'qr' => 'QR code (not ready)',
+        'barcode' => 'Barcode (not ready)',
+        'chart' => 'Chart (not ready)',
+    ];
+
+    private const ANCHORS = [
+        'top-left' => 'Top left',
+        'top-center' => 'Top center',
+        'top-right' => 'Top right',
+        'center-left' => 'Center left',
+        'center' => 'Center',
+        'center-right' => 'Center right',
+        'bottom-left' => 'Bottom left',
+        'bottom-center' => 'Bottom center',
+        'bottom-right' => 'Bottom right',
+    ];
+
     #[Locked]
     public string $contentId = '';
 
-    public string $name = '';
+    #[Locked]
+    public string $loadedVersion = '';
 
-    public string $description = '';
+    #[Locked]
+    public ?string $previewSignature = null;
+
+    #[Locked]
+    public ?string $renderedPreviewToken = null;
+
+    #[Locked]
+    public ?string $conflictMessage = null;
+
+    #[Locked]
+    public ?string $pendingNavigation = null;
+
+    #[Locked]
+    public string $originalElementsSignature = '';
+
+    #[Locked]
+    public string $originalNewContentName = '';
+
+    public bool $showNavigationConfirmation = false;
+
+    public string $contentName = '';
 
     public int $baseWidth = 800;
 
     public int $baseHeight = 480;
 
-    public int $allowedWidthMin = 800;
+    public int $contentRotation = 0;
 
-    public int $allowedWidthMax = 800;
+    public string $newContentName = '';
 
-    public int $allowedHeightMin = 480;
+    /** @var array<string, mixed> */
+    public array $layout = [];
 
-    public int $allowedHeightMax = 480;
-
-    public float $aspectRatioTolerance = 0;
-
-    public int $displayCheckWidth = 800;
-
-    public int $displayCheckHeight = 480;
-    public string $renderingMode = 'live';
-
-    /** @var array{compatible: bool, aspectRatio: string, deviation: float, reference: 'configured'|'base'}|null */
-    #[Locked]
-    public ?array $displayCheckResult = null;
-
-    public int $rotation = 0;
-
-    public string $language = 'en';
-
-    public bool $active = true;
+    /** @var array<int, array<string, mixed>> */
+    public array $elements = [];
 
     public function mount(Content $content): void
     {
         Gate::authorize('update', $content);
-        $this->contentId = $content->id;
-        $this->name = $content->name;
-        $this->description = $content->description ?? '';
-        $this->baseWidth = $content->base_width;
-        $this->baseHeight = $content->base_height;
-        $this->allowedWidthMin = $content->allowed_width_min;
-        $this->allowedWidthMax = $content->allowed_width_max;
-        $this->allowedHeightMin = $content->allowed_height_min;
-        $this->allowedHeightMax = $content->allowed_height_max;
-        $this->aspectRatioTolerance = (float) $content->aspect_ratio_tolerance;
-        $this->displayCheckWidth = $content->base_width;
-        $this->displayCheckHeight = $content->base_height;
-        $this->rotation = $content->rotation;
-        $this->renderingMode = $content->rendering_mode;
-        $this->language = $content->language;
-        $this->active = $content->active;
+
+        $this->loadContent($content);
+        $this->restorePreviewDraft(session()->pull('content-layout-preview-'.$content->id));
     }
 
-    public function updatedDisplayCheckWidth(): void
+    /** @return array<string, string> */
+    public function supportedElementTypes(): array
     {
-        $this->displayCheckResult = null;
+        return self::ELEMENT_TYPES;
     }
 
-    public function updatedDisplayCheckHeight(): void
+    /** @return array<string, string> */
+    public function anchors(): array
     {
-        $this->displayCheckResult = null;
+        return self::ANCHORS;
     }
 
-    public function updatedBaseWidth(): void
+    /** @return array<string, string> */
+    public function fontFamilies(): array
     {
-        $this->displayCheckResult = null;
+        return ManagedFontCatalog::families();
     }
 
-    public function updatedBaseHeight(): void
+    /** @return array<string, string> */
+    public function logicalColors(): array
     {
-        $this->displayCheckResult = null;
+        return [
+            'black' => (string) __('Black'),
+            'white' => (string) __('White'),
+            'red' => (string) __('Red'),
+            'yellow' => (string) __('Yellow'),
+        ];
     }
 
-    public function updatedAspectRatioTolerance(): void
+    public function setLogicalColor(int $index, string $color): void
     {
-        $this->displayCheckResult = null;
+        $this->authorizeEditor();
+        abort_unless(array_key_exists($index, $this->elements), 404);
+        abort_unless(array_key_exists($color, LogicalColors::REFERENCE_HEX), 422);
+
+        $style = $this->elements[$index]['style'] ?? null;
+        abort_unless(is_array($style), 422, 'Element style must be an array.');
+        $style = $this->normalizeElementData($style);
+        $style['color'] = LogicalColors::REFERENCE_HEX[$color];
+        $this->elements[$index]['style'] = $style;
     }
 
-    public function baseAspectRatio(): ?string
+    public function addElement(): void
     {
-        if ($this->baseWidth < 1 || $this->baseHeight < 1) {
-            return null;
-        }
+        $this->authorizeEditor();
 
-        return ContentDimensionValidator::normalizeAspectRatio($this->baseWidth.':'.$this->baseHeight);
+        $this->elements[] = $this->defaultElement('text', count($this->elements) + 1);
+        $this->previewSignature = null;
     }
 
-    public function checkDisplayCompatibility(): void
+    public function changeElementType(int $index, string $type): void
     {
-        $content = Content::query()->findOrFail($this->contentId);
-        Gate::authorize('update', $content);
-        $this->displayCheckResult = null;
+        $this->authorizeEditor();
+        abort_unless(array_key_exists($index, $this->elements), 404);
+        abort_unless(array_key_exists($type, self::ELEMENT_TYPES), 422);
 
-        $this->validate([
-            'displayCheckWidth' => ['required', 'integer', 'min:1', 'max:4000'],
-            'displayCheckHeight' => ['required', 'integer', 'min:1', 'max:4000'],
-            'baseWidth' => ['required', 'integer', 'min:1', 'max:4000'],
-            'baseHeight' => ['required', 'integer', 'min:1', 'max:4000'],
-            'allowedWidthMin' => ['required', 'integer', 'min:1', 'max:4000'],
-            'allowedWidthMax' => ['required', 'integer', 'min:1', 'max:4000'],
-            'allowedHeightMin' => ['required', 'integer', 'min:1', 'max:4000'],
-            'allowedHeightMax' => ['required', 'integer', 'min:1', 'max:4000'],
-            'aspectRatioTolerance' => ['required', 'numeric', 'min:0', 'max:100'],
-        ]);
+        $this->elements[$index]['type'] = $type;
+        $this->elements[$index]['settings'] = $this->defaultSettings($type);
+        $this->previewSignature = null;
+    }
 
-        try {
-            ContentDimensionValidator::validateBaseDimensions($this->baseWidth, $this->baseHeight);
-        } catch (\InvalidArgumentException $exception) {
-            $this->addError('baseWidth', $exception->getMessage());
+    public function moveElementUp(int $index): void
+    {
+        $this->authorizeEditor();
+        abort_unless(array_key_exists($index, $this->elements), 404);
 
+        if ($index === 0) {
             return;
         }
 
-        try {
-            ContentDimensionValidator::validateRange(
-                $this->allowedWidthMin,
-                $this->allowedWidthMax,
-                $this->allowedHeightMin,
-                $this->allowedHeightMax,
-            );
-        } catch (\InvalidArgumentException $exception) {
-            $this->addError('allowedWidthMin', $exception->getMessage());
+        [$this->elements[$index - 1], $this->elements[$index]] = [$this->elements[$index], $this->elements[$index - 1]];
+        $this->elements = array_values($this->elements);
+        $this->previewSignature = null;
+    }
 
+    public function moveElementDown(int $index): void
+    {
+        $this->authorizeEditor();
+        abort_unless(array_key_exists($index, $this->elements), 404);
+
+        if ($index >= count($this->elements) - 1) {
             return;
         }
 
-        $this->displayCheckResult = ContentDimensionValidator::evaluateDisplayCompatibility(
-            $this->baseWidth,
-            $this->baseHeight,
-            $this->allowedWidthMin,
-            $this->allowedWidthMax,
-            $this->allowedHeightMin,
-            $this->allowedHeightMax,
-            null,
-            $this->aspectRatioTolerance,
-            $this->displayCheckWidth,
-            $this->displayCheckHeight,
-        );
+        [$this->elements[$index], $this->elements[$index + 1]] = [$this->elements[$index + 1], $this->elements[$index]];
+        $this->elements = array_values($this->elements);
+        $this->previewSignature = null;
+    }
+
+    public function deleteElement(int $index): void
+    {
+        $this->authorizeEditor();
+        abort_unless(array_key_exists($index, $this->elements), 404);
+
+        array_splice($this->elements, $index, 1);
+        $this->previewSignature = null;
+    }
+
+    public function preview(ContentLayoutRenderer $renderer, PreviewImageStore $previewImages): void
+    {
+        $content = $this->authorizeEditor();
+        $this->validate($this->elementRules());
+        $userId = Auth::id();
+        abort_unless(is_string($userId), 403);
+
+        $png = $renderer->render(array_values($this->elements), $this->baseWidth, $this->baseHeight, $this->contentRotation, showElementBounds: true);
+        $this->renderedPreviewToken = $previewImages->put($content->id, $userId, $png);
+        $this->previewSignature = $this->elementsSignature();
     }
 
     public function save(): mixed
     {
+        return $this->persistLayout();
+    }
+
+    public function requestNavigation(string $destination, bool $clientHasUnsavedChanges = false): mixed
+    {
+        $this->authorizeEditor();
+        abort_unless($this->isInternalNavigation($destination), 400, 'Navigation target must be an internal path.');
+
+        if (! $clientHasUnsavedChanges && ! $this->hasUnsavedChanges()) {
+            return $this->redirect($destination, navigate: true);
+        }
+
+        $this->pendingNavigation = $destination;
+        $this->showNavigationConfirmation = true;
+
+        return null;
+    }
+
+    public function stayOnEditor(): void
+    {
+        $this->pendingNavigation = null;
+        $this->showNavigationConfirmation = false;
+    }
+
+    public function discardChangesAndContinue(): mixed
+    {
+        $this->authorizeEditor();
+        $destination = $this->pendingNavigation;
+        abort_unless(is_string($destination), 400, 'No pending navigation target exists.');
+
+        $this->pendingNavigation = null;
+        $this->showNavigationConfirmation = false;
+
+        return $this->redirect($destination, navigate: true);
+    }
+
+    public function hasUnsavedChanges(): bool
+    {
+        return $this->elementsSignature() !== $this->originalElementsSignature || $this->newContentName !== $this->originalNewContentName;
+    }
+
+    public function reloadLatest(): void
+    {
         $content = Content::query()->findOrFail($this->contentId);
         Gate::authorize('update', $content);
+
+        $this->loadContent($content);
+        $this->dispatch('content-editor-clean');
+    }
+
+    public function saveAsNew(): mixed
+    {
+        Gate::authorize('create', Content::class);
+        $this->authorizeEditor();
+        $this->validate($this->elementRules());
+
+        if ($this->previewSignature === null || ! hash_equals($this->previewSignature, $this->elementsSignature())) {
+            $this->addError('preview', __('Preview the current layout before saving.'));
+
+            return null;
+        }
+
         $this->validate([
-            'name' => ['required', 'string', 'max:150'],
-            'description' => ['nullable', 'string', 'max:2000'],
-            'baseWidth' => ['required', 'integer', 'min:1', 'max:4000'],
-            'baseHeight' => ['required', 'integer', 'min:1', 'max:4000'],
-            'allowedWidthMin' => ['required', 'integer', 'min:1', 'max:4000'],
-            'allowedWidthMax' => ['required', 'integer', 'min:1', 'max:4000'],
-            'allowedHeightMin' => ['required', 'integer', 'min:1', 'max:4000'],
-            'allowedHeightMax' => ['required', 'integer', 'min:1', 'max:4000'],
-            'aspectRatioTolerance' => ['required', 'numeric', 'min:0', 'max:100'],
-            'rotation' => ['required', 'integer', 'in:0,90,180,270'],
-            'renderingMode' => ['required', 'string', 'in:live,scheduled'],
-            'language' => ['required', 'string', 'in:de,en,individual'],
+            'newContentName' => ['required', 'string', 'max:150'],
         ]);
-        ContentDimensionValidator::validateBaseDimensions($this->baseWidth, $this->baseHeight);
-        ContentDimensionValidator::validateRange($this->allowedWidthMin, $this->allowedWidthMax, $this->allowedHeightMin, $this->allowedHeightMax);
-        $aspectRatio = ContentDimensionValidator::normalizeAspectRatio($this->baseWidth.':'.$this->baseHeight);
 
         $user = Auth::user();
         abort_unless($user instanceof User, 403);
 
-        $content->update([
-            'name' => trim($this->name),
-            'description' => trim($this->description) ?: null,
-            'active' => $this->active,
-            'base_width' => $this->baseWidth,
-            'base_height' => $this->baseHeight,
-            'allowed_width_min' => $this->allowedWidthMin,
-            'allowed_width_max' => $this->allowedWidthMax,
-            'allowed_height_min' => $this->allowedHeightMin,
-            'allowed_height_max' => $this->allowedHeightMax,
-            'aspect_ratio' => $aspectRatio,
-            'aspect_ratio_tolerance' => $this->aspectRatioTolerance,
-            'rotation' => $this->rotation,
-            'rendering_mode' => $this->renderingMode,
-            'language' => $this->language,
-            'last_editor_id' => $user->id,
-            'last_editor_name' => $user->name,
-            'last_changed_at' => now(),
+        $source = Content::query()->findOrFail($this->contentId);
+        Gate::authorize('update', $source);
+
+        $content = DB::transaction(function () use ($source, $user): Content {
+            $content = $source->replicate();
+            $content->name = trim($this->newContentName);
+            $content->layout = array_merge($this->layout, ['elements' => array_values($this->elements)]);
+            $content->last_editor_id = $user->id;
+            $content->last_editor_name = $user->name;
+            $content->last_changed_at = now();
+            $content->save();
+            $content->users()->attach($user->id);
+
+            return $content;
+        });
+
+        return $this->redirect(route('contents.editor', $content), navigate: true);
+    }
+
+    public function isPreviewCurrent(): bool
+    {
+        return $this->previewSignature !== null && hash_equals($this->previewSignature, $this->elementsSignature());
+    }
+
+    public function previewWidth(): int
+    {
+        return in_array($this->contentRotation, [90, 270], true) ? $this->baseHeight : $this->baseWidth;
+    }
+
+    public function previewHeight(): int
+    {
+        return in_array($this->contentRotation, [90, 270], true) ? $this->baseWidth : $this->baseHeight;
+    }
+
+    public function previewImageUrl(): ?string
+    {
+        if (! $this->isPreviewCurrent() || ! is_string($this->renderedPreviewToken)) {
+            return null;
+        }
+
+        return route('contents.preview-image', [
+            'content' => $this->contentId,
+            'token' => $this->renderedPreviewToken,
+        ]);
+    }
+
+    public function openFinalView(ContentLayoutRenderer $renderer, PreviewImageStore $previewImages): mixed
+    {
+        $content = $this->authorizeEditor();
+        $this->validate($this->elementRules());
+        $userId = Auth::id();
+        abort_unless(is_string($userId), 403);
+
+        $png = $renderer->render(array_values($this->elements), $this->baseWidth, $this->baseHeight, $this->contentRotation);
+        $imageToken = $previewImages->put($content->id, $userId, $png);
+        $this->renderedPreviewToken = $imageToken;
+        $this->previewSignature = $this->elementsSignature();
+
+        session()->flash('content-layout-preview-'.$this->contentId, [
+            'width' => $this->baseWidth,
+            'height' => $this->baseHeight,
+            'rotation' => $this->contentRotation,
+            'imageToken' => $imageToken,
+            'elements' => array_values($this->elements),
+            'newContentName' => $this->newContentName,
+            'loadedVersion' => $this->loadedVersion,
         ]);
 
-        return $this->redirect(route('contents.show', $content), navigate: true);
+        return $this->redirect(route('contents.preview', $this->contentId), navigate: true);
+    }
+
+    private function persistLayout(): mixed
+    {
+        $this->authorizeEditor();
+        $this->validate($this->elementRules());
+
+        $user = Auth::user();
+        abort_unless($user instanceof User, 403);
+
+        $content = DB::transaction(function () use ($user): Content {
+            $content = Content::query()->lockForUpdate()->findOrFail($this->contentId);
+            Gate::authorize('update', $content);
+
+            if (! hash_equals($this->loadedVersion, $this->contentVersion($content))) {
+                $lastChangedAt = $content->last_changed_at;
+                $updatedAt = $content->updated_at;
+                $name = is_string($content->last_editor_name)
+                    ? $content->last_editor_name
+                    : (string) __('Another user');
+                $time = $lastChangedAt instanceof \DateTimeInterface
+                    ? $lastChangedAt->format('Y-m-d H:i:s')
+                    : ($updatedAt instanceof \DateTimeInterface ? $updatedAt->format('Y-m-d H:i:s') : (string) __('an unknown time'));
+                $this->conflictMessage = (string) __(':name last saved changes at :time. Reload the latest version before saving.', [
+                    'name' => $name,
+                    'time' => $time,
+                ]);
+                $this->addError('conflict', $this->conflictMessage);
+
+                return $content;
+            }
+
+            $content->layout = array_merge($this->layout, ['elements' => array_values($this->elements)]);
+            $content->last_editor_id = $user->id;
+            $content->last_editor_name = $user->name;
+            $content->last_changed_at = now();
+            $content->save();
+
+            return $content;
+        });
+
+        if ($this->conflictMessage !== null) {
+            return null;
+        }
+
+        $this->loadedVersion = $this->contentVersion($content);
+        $this->originalElementsSignature = $this->elementsSignature();
+        $this->showNavigationConfirmation = false;
+        $this->pendingNavigation = null;
+        $this->dispatch('content-editor-state', dirty: $this->hasUnsavedChanges());
+
+        return null;
+    }
+
+    private function isInternalNavigation(string $destination): bool
+    {
+        $parts = parse_url($destination);
+
+        return is_array($parts) && isset($parts['path']) && str_starts_with($parts['path'], '/') && ! isset($parts['scheme']) && ! isset($parts['host']) && ! str_contains($destination, '\\') && preg_match('/[\r\n]/', $destination) !== 1;
+    }
+
+    private function restorePreviewDraft(mixed $draft): void
+    {
+        if ($draft === null) {
+            return;
+        }
+
+        abort_unless(is_array($draft) && is_int($draft['width'] ?? null) && $draft['width'] > 0 && is_int($draft['height'] ?? null) && $draft['height'] > 0 && is_array($draft['elements'] ?? null) && is_string($draft['imageToken'] ?? null) && is_string($draft['newContentName'] ?? null) && is_string($draft['loadedVersion'] ?? null), 422, 'Content preview draft is invalid.');
+
+        $this->elements = $this->normalizeElements($draft['elements']);
+        $this->renderedPreviewToken = $draft['imageToken'];
+        $this->newContentName = $draft['newContentName'];
+        $this->loadedVersion = $draft['loadedVersion'];
+        $this->previewSignature = $this->elementsSignature();
+    }
+
+    /**
+     * @return array{name: string, type: string, x: int, y: int, width: int, height: int, anchor: string, rotation: int, enabled: bool, style: array<string, mixed>, settings: array<string, mixed>}
+     */
+    private function defaultElement(string $type, int $number): array
+    {
+        return [
+            'name' => (string) __('Element :number', ['number' => $number]),
+            'type' => $type,
+            'x' => 0,
+            'y' => 0,
+            'width' => 160,
+            'height' => 48,
+            'anchor' => 'top-left',
+            'rotation' => 0,
+            'enabled' => true,
+            'style' => [
+                'color' => '#000000',
+                'font_family' => 'lato',
+                'font_size' => 24,
+                'bold' => false,
+                'italic' => false,
+                'underline' => false,
+                'align' => 'left',
+                'vertical_align' => 'top',
+                'line_spacing' => 0,
+                'character_spacing' => 0,
+                'wrap' => true,
+                'max_lines' => null,
+            ],
+            'settings' => $this->defaultSettings($type),
+        ];
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function defaultSettings(string $type): array
+    {
+        return match ($type) {
+            'text' => ['text' => ''],
+            'datetime' => ['format' => 'date', 'prefix' => ''],
+            'news' => ['source' => '', 'items' => 5],
+            'weather' => ['location' => '', 'units' => 'metric'],
+            'calendar' => ['source' => '', 'days' => 7],
+            'image' => ['asset' => '', 'mode' => 'contain'],
+            'shape' => ['shape' => 'rectangle', 'fill_color' => '#000000', 'stroke_color' => '#000000', 'stroke_width' => 1],
+            'icon' => ['icon' => 'home'],
+            'qr' => ['value' => ''],
+            'barcode' => ['value' => '', 'format' => 'code128'],
+            'chart' => ['chart_type' => 'bar', 'data' => '1,2,3'],
+            default => [],
+        };
+    }
+
+    /**
+     * @return array<string, array<int, string|\Illuminate\Validation\Rules\In>>
+     */
+    private function elementRules(): array
+    {
+        return [
+            'elements' => ['array', 'max:100'],
+            'elements.*' => ['array'],
+            'elements.*.name' => ['required', 'string', 'max:150'],
+            'elements.*.type' => ['required', 'string', Rule::in(array_keys(self::ELEMENT_TYPES))],
+            'elements.*.x' => ['required', 'integer', 'min:-4000', 'max:4000'],
+            'elements.*.y' => ['required', 'integer', 'min:-4000', 'max:4000'],
+            'elements.*.width' => ['required', 'integer', 'min:1', 'max:4000'],
+            'elements.*.height' => ['required', 'integer', 'min:1', 'max:4000'],
+            'elements.*.anchor' => ['required', 'string', Rule::in(array_keys(self::ANCHORS))],
+            'elements.*.rotation' => ['required', 'numeric', 'min:-3600', 'max:3600'],
+            'elements.*.enabled' => ['required', 'boolean'],
+            'elements.*.style' => ['required', 'array'],
+            'elements.*.style.color' => ['required', 'string', 'regex:/^#[0-9A-Fa-f]{6}$/'],
+            'elements.*.style.font_family' => ['required', 'string', Rule::in(array_keys(ManagedFontCatalog::families()))],
+            'elements.*.style.font_size' => ['required', 'integer', 'min:1', 'max:512'],
+            'elements.*.style.bold' => ['required', 'boolean'],
+            'elements.*.style.italic' => ['required', 'boolean'],
+            'elements.*.style.underline' => ['required', 'boolean'],
+            'elements.*.style.align' => ['required', 'string', Rule::in(['left', 'center', 'right'])],
+            'elements.*.style.vertical_align' => ['required', 'string', Rule::in(['top', 'middle', 'bottom'])],
+            'elements.*.style.line_spacing' => ['required', 'integer', 'min:0', 'max:100'],
+            'elements.*.style.character_spacing' => ['required', 'numeric', 'min:-20', 'max:100'],
+            'elements.*.style.wrap' => ['required', 'boolean'],
+            'elements.*.style.max_lines' => ['nullable', 'integer', 'min:1', 'max:100'],
+            'elements.*.settings' => ['required', 'array'],
+            'elements.*.settings.text' => ['nullable', 'string', 'max:4000'],
+            'elements.*.settings.format' => ['nullable', 'string', Rule::in(['weekday', 'date', 'time', 'datetime', 'ean13', 'code128'])],
+            'elements.*.settings.prefix' => ['nullable', 'string', 'max:100'],
+            'elements.*.settings.source' => ['nullable', 'string', 'max:150'],
+            'elements.*.settings.items' => ['nullable', 'integer', 'min:1', 'max:20'],
+            'elements.*.settings.location' => ['nullable', 'string', 'max:150'],
+            'elements.*.settings.units' => ['nullable', 'string', Rule::in(['metric', 'imperial'])],
+            'elements.*.settings.days' => ['nullable', 'integer', 'min:1', 'max:30'],
+            'elements.*.settings.asset' => ['nullable', 'string', 'max:255'],
+            'elements.*.settings.mode' => ['nullable', 'string', Rule::in(['contain', 'cover', 'crop', 'fit'])],
+            'elements.*.settings.shape' => ['nullable', 'string', Rule::in(['rectangle', 'circle', 'line', 'polygon', 'star'])],
+            'elements.*.settings.fill_color' => ['nullable', 'string', 'regex:/^(#[0-9A-Fa-f]{6}|black|white|red|yellow)$/'],
+            'elements.*.settings.stroke_color' => ['nullable', 'string', 'regex:/^(#[0-9A-Fa-f]{6}|black|white|red|yellow)$/'],
+            'elements.*.settings.stroke_width' => ['nullable', 'integer', 'min:1', 'max:100'],
+            'elements.*.settings.icon' => ['nullable', 'string', 'max:100'],
+            'elements.*.settings.value' => ['nullable', 'string', 'max:2000'],
+            'elements.*.settings.chart_type' => ['nullable', 'string', Rule::in(['bar', 'line', 'pie'])],
+            'elements.*.settings.data' => ['nullable', 'string', 'max:2000'],
+        ];
+    }
+
+    private function authorizeEditor(): Content
+    {
+        $content = Content::query()->findOrFail($this->contentId);
+        Gate::authorize('update', $content);
+
+        return $content;
+    }
+
+    private function loadContent(Content $content): void
+    {
+        $this->contentId = $content->id;
+        $this->loadedVersion = $this->contentVersion($content);
+        $this->contentName = $content->name;
+        $this->baseWidth = $content->base_width;
+        $this->baseHeight = $content->base_height;
+        $this->contentRotation = $content->rotation;
+        $this->newContentName = $content->name.' copy';
+        $this->layout = is_array($content->layout) ? $content->layout : [];
+
+        $elements = $this->layout['elements'] ?? [];
+        abort_unless(is_array($elements), 422, 'Content layout elements must be an array.');
+
+        $this->elements = [];
+        foreach (array_values($elements) as $index => $element) {
+            abort_unless(is_array($element), 422, 'Content layout elements must contain objects.');
+            $element = $this->normalizeElementData($element);
+
+            $type = $element['type'] ?? 'text';
+            abort_unless(is_string($type) && array_key_exists($type, self::ELEMENT_TYPES), 422, 'Content layout contains an unsupported element type.');
+            $default = $this->defaultElement($type, $index + 1);
+            $normalized = array_merge($default, $element);
+            $storedStyle = is_array($element['style'] ?? null) ? $this->normalizeElementData($element['style']) : [];
+            $normalized['style'] = array_merge($default['style'], $storedStyle);
+            $storedFontFamily = $normalized['style']['font_family'];
+            if (is_string($storedFontFamily)) {
+                $normalized['style']['font_family'] = ManagedFontCatalog::normalize($storedFontFamily);
+            }
+            $storedColor = $normalized['style']['color'];
+            if (is_string($storedColor) && array_key_exists($storedColor, LogicalColors::REFERENCE_HEX)) {
+                $normalized['style']['color'] = LogicalColors::REFERENCE_HEX[$storedColor];
+            }
+            $storedSettings = is_array($element['settings'] ?? null) ? $this->normalizeElementData($element['settings']) : [];
+            $normalized['settings'] = array_merge($this->defaultSettings($type), $storedSettings);
+            $this->elements[] = $normalized;
+        }
+
+        $this->originalElementsSignature = $this->elementsSignature();
+        $this->originalNewContentName = $this->newContentName;
+        $this->previewSignature = null;
+        $this->conflictMessage = null;
+    }
+
+    /**
+     * @param  array<mixed, mixed>  $elements
+     * @return array<int, array<string, mixed>>
+     */
+    private function normalizeElements(array $elements): array
+    {
+        $normalizedElements = [];
+        foreach ($elements as $element) {
+            abort_unless(is_array($element), 422, 'Content preview draft elements must contain objects.');
+            $normalizedElements[] = $this->normalizeElementData($element);
+        }
+
+        return $normalizedElements;
+    }
+
+    /**
+     * @param  array<mixed, mixed>  $element
+     * @return array<string, mixed>
+     */
+    private function normalizeElementData(array $element): array
+    {
+        $normalized = [];
+        foreach ($element as $key => $value) {
+            abort_unless(is_string($key), 422, 'Content layout element keys must be strings.');
+            $normalized[$key] = $value;
+        }
+
+        return $normalized;
+    }
+
+    private function contentVersion(Content $content): string
+    {
+        return hash(
+            'sha256',
+            json_encode(
+                [
+                    'name' => $content->name,
+                    'base_width' => $content->base_width,
+                    'base_height' => $content->base_height,
+                    'rotation' => $content->rotation,
+                    'layout' => $content->layout,
+                ],
+                JSON_THROW_ON_ERROR,
+            ),
+        );
+    }
+
+    private function elementsSignature(): string
+    {
+        return hash('sha256', serialize($this->elements));
     }
 };
 ?>
 
-<section>
-    <div class="mx-auto w-full max-w-3xl">
-        <flux:heading size="xl">{{ __('Content editor') }}</flux:heading>
+<section class="flex flex-col gap-6" x-data="{ editorDirty: @js($this->hasUnsavedChanges()), navigationApproved: false }" x-on:input="editorDirty = true; navigationApproved = false"
+    x-on:change="editorDirty = true; navigationApproved = false"
+    x-on:click="
+        const target = $event.target instanceof Element ? $event.target : null;
+        navigationApproved = target !== null && target.closest('[data-navigation-approved]') !== null;
+        if (target !== null && target.closest('[data-editor-change]')) editorDirty = true;
+    "
+    x-on:content-editor-clean.window="editorDirty = false"
+    x-on:content-editor-state.window="editorDirty = $event.detail.dirty"
+    x-on:click.document.capture="
+        const target = $event.target instanceof Element ? $event.target : null;
+        const approvedAction = target?.closest('[data-navigation-approved]');
+        if (approvedAction) {
+            navigationApproved = true;
+            return;
+        }
+        navigationApproved = false;
+        const link = target?.closest('a[href]');
+        if (!editorDirty || !link || $event.button !== 0 || $event.metaKey || $event.ctrlKey || $event.shiftKey || $event.altKey || link.target || link.hasAttribute('download')) return;
+        const destination = new URL(link.href, window.location.href);
+        if (destination.origin !== window.location.origin || (destination.pathname === window.location.pathname && destination.search === window.location.search)) return;
+        $event.preventDefault();
+        $event.stopImmediatePropagation();
+        $wire.requestNavigation(destination.pathname + destination.search + destination.hash, true);
+    "
+    x-on:popstate.window="navigationApproved = false"
+    x-on:livewire:navigate.document="
+        if (navigationApproved) {
+            navigationApproved = false;
+            return;
+        }
+        if (!editorDirty) return;
+        const destination = $event.detail.url;
+        $event.preventDefault();
+        $wire.requestNavigation(destination.pathname + destination.search + destination.hash, true);
+    "
+    x-on:beforeunload.window="
+        if (!editorDirty) return;
+        $event.preventDefault();
+        $event.returnValue = '';
+    ">
+    <div class="flex flex-wrap items-center justify-between gap-4">
+        <div>
+            <flux:heading size="xl">{{ __('Content editor') }}: {{ $contentName }}</flux:heading>
+            <flux:subheading>
+                {{ __('Edit layout elements using forms. Their order controls front-to-back drawing order.') }}
+            </flux:subheading>
+        </div>
+        <div class="flex flex-wrap gap-2">
+            <flux:button variant="outline" href="{{ route('contents.show', $contentId) }}" wire:navigate>
+                {{ __('Back to content') }}
+            </flux:button>
+            <flux:button variant="outline" href="{{ route('contents.settings', $contentId) }}" wire:navigate>
+                {{ __('Settings') }}
+            </flux:button>
+            <flux:button icon="check" wire:click="save"
+                x-bind:class="editorDirty ? 'ring-2 ring-amber-500 ring-offset-2 dark:ring-amber-400' : ''">
+                {{ __('Save layout') }}
+            </flux:button>
+        </div>
+    </div>
 
-        <form wire:submit="save" class="mt-6 flex flex-col gap-5">
-            <flux:input wire:model="name" label="{{ __('Name') }}" required maxlength="150" />
-            <flux:textarea wire:model="description" label="{{ __('Description') }}" maxlength="2000" />
-            <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <flux:input wire:model.live="baseWidth" type="number" label="{{ __('Base width') }}" min="1"
-                    max="4000" required />
-                <flux:input wire:model.live="baseHeight" type="number" label="{{ __('Base height') }}" min="1"
-                    max="4000" required />
-            </div>
-            <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <flux:input wire:model="allowedWidthMin" type="number" label="{{ __('Minimum display width') }}"
-                    min="1" max="4000" />
-                <flux:input wire:model="allowedWidthMax" type="number" label="{{ __('Maximum display width') }}"
-                    min="1" max="4000" />
-                <flux:input wire:model="allowedHeightMin" type="number" label="{{ __('Minimum display height') }}"
-                    min="1" max="4000" />
-                <flux:input wire:model="allowedHeightMax" type="number" label="{{ __('Maximum display height') }}"
-                    min="1" max="4000" />
-            </div>
-            <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <div class="flex flex-col justify-center gap-1">
-                    <span class="text-sm font-medium text-zinc-800 dark:text-white">{{ __('Aspect ratio') }}</span>
-                    <span class="text-sm text-zinc-500 dark:text-zinc-400">{{ $this->baseAspectRatio() ?? '-' }}</span>
-                </div>
-                <flux:input wire:model.live="aspectRatioTolerance" type="number" step="0.01"
-                    label="{{ __('Aspect tolerance (%)') }}" min="0" max="100" />
-            </div>
-            <flux:modal.trigger name="display-validation">
-                <flux:button type="button" variant="outline">{{ __('Check display compatibility') }}</flux:button>
-            </flux:modal.trigger>
-            <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <flux:select wire:model="rotation" label="{{ __('Rotation') }}">
-                    @foreach ([0, 90, 180, 270] as $rotation)
-                        <flux:select.option value="{{ $rotation }}">{{ $rotation }}°</flux:select.option>
-                    @endforeach
-                </flux:select>
-                <flux:select wire:model="language" label="{{ __('Language') }}">
-                    <flux:select.option value="en">English</flux:select.option>
-                    <flux:select.option value="de">German</flux:select.option>
-                    <flux:select.option value="individual">Individual</flux:select.option>
-                </flux:select>
-            </div>
-            <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <flux:select wire:model="renderingMode" label="{{ __('Rendering mode') }}">
-                    <flux:select.option value="live">Live</flux:select.option>
-                    <flux:select.option value="scheduled">Scheduled</flux:select.option>
-                </flux:select>
-            </div>
-            <flux:checkbox wire:model="active" label="{{ __('Active') }}" />
-            <div class="flex gap-3">
-                <flux:button type="submit">{{ __('Save') }}</flux:button>
-                <flux:button variant="ghost" href="{{ route('contents.index') }}" wire:navigate>{{ __('Cancel') }}
+    @if ($conflictMessage)
+        <flux:callout variant="warning" icon="exclamation-triangle">
+            <flux:callout.heading>{{ __('The content changed while you were editing.') }}</flux:callout.heading>
+            <flux:callout.text>{{ $conflictMessage }}</flux:callout.text>
+            <x-slot name="actions">
+                <flux:button size="sm" variant="outline" wire:click="reloadLatest"
+                    wire:confirm="{{ __('Discard your unsaved changes and reload the latest version?') }}">
+                    {{ __('Reload latest') }}
                 </flux:button>
-            </div>
-        </form>
+            </x-slot>
+        </flux:callout>
+    @endif
 
-        <flux:modal name="display-validation" class="md:min-w-md">
-            <div class="space-y-6">
-                <div>
-                    <flux:heading size="lg">{{ __('Display validation') }}</flux:heading>
-                    <flux:subheading>
-                        {{ __('Check whether a display fits the current content settings. This does not change those settings.') }}
-                    </flux:subheading>
+    @error('preview')
+        <flux:callout variant="danger">{{ $message }}</flux:callout>
+    @enderror
+    @error('conflict')
+        <flux:callout variant="warning">{{ $message }}</flux:callout>
+    @enderror
+
+    <div class="grid gap-6 xl:grid-cols-[minmax(0,1.3fr)_minmax(20rem,0.7fr)]">
+        <div class="flex flex-col gap-4">
+            @forelse ($elements as $index => $element)
+                <article wire:key="element-{{ $index }}"
+                    class="rounded-xl border border-zinc-200 p-4 dark:border-zinc-700">
+                    <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
+                        <div class="flex items-center gap-2">
+                            <flux:heading size="lg">{{ $element['name'] }}</flux:heading>
+                            <flux:badge>{{ $this->supportedElementTypes()[$element['type']] ?? $element['type'] }}
+                            </flux:badge>
+                        </div>
+                        <div class="flex gap-1">
+                            <flux:button size="sm" variant="ghost" icon="chevron-up"
+                                aria-label="{{ __('Move element up') }}"
+                                wire:click="moveElementUp({{ $index }})" :disabled="$index === 0"
+                                data-editor-change="true" />
+                            <flux:button size="sm" variant="ghost" icon="chevron-down"
+                                aria-label="{{ __('Move element down') }}"
+                                wire:click="moveElementDown({{ $index }})"
+                                :disabled="$index === count($elements) - 1" data-editor-change="true" />
+                            <flux:button size="sm" variant="danger" icon="trash"
+                                aria-label="{{ __('Delete element') }}"
+                                wire:click="deleteElement({{ $index }})"
+                                wire:confirm="{{ __('Delete this element?') }}" data-editor-change="true" />
+                        </div>
+                    </div>
+
+                    <div class="grid gap-4 sm:grid-cols-2">
+                        <flux:input wire:model="elements.{{ $index }}.name" label="{{ __('Element name') }}"
+                            required maxlength="150" />
+                        <flux:select label="{{ __('Type') }}"
+                            wire:change="changeElementType({{ $index }}, $event.target.value)">
+                            @foreach ($this->supportedElementTypes() as $type => $label)
+                                <flux:select.option :value="$type" :selected="$element['type'] === $type">
+                                    {{ __($label) }}
+                                </flux:select.option>
+                            @endforeach
+                        </flux:select>
+                    </div>
+
+                    <div class="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                        <flux:input wire:model="elements.{{ $index }}.x" type="number"
+                            label="{{ __('X position') }}" min="-4000" max="4000" />
+                        <flux:input wire:model="elements.{{ $index }}.y" type="number"
+                            label="{{ __('Y position') }}" min="-4000" max="4000" />
+                        <flux:input wire:model="elements.{{ $index }}.width" type="number"
+                            label="{{ __('Width') }}" min="1" max="4000" />
+                        <flux:input wire:model="elements.{{ $index }}.height" type="number"
+                            label="{{ __('Height') }}" min="1" max="4000" />
+                    </div>
+
+                    <div class="mt-4 grid gap-4 sm:grid-cols-4">
+                        <flux:select wire:model="elements.{{ $index }}.anchor" label="{{ __('Anchor') }}">
+                            @foreach ($this->anchors() as $anchor => $label)
+                                <flux:select.option :value="$anchor">{{ __($label) }}</flux:select.option>
+                            @endforeach
+                        </flux:select>
+                        <flux:input wire:model="elements.{{ $index }}.rotation" type="number" step="any"
+                            label="{{ __('Rotation (degrees)') }}" min="-3600" max="3600" />
+                        <div class="self-center">
+                            <flux:checkbox wire:model="elements.{{ $index }}.enabled"
+                                label="{{ __('Enabled') }}" />
+                        </div>
+                    </div>
+
+                    <hr class="my-4 border-zinc-200 dark:border-zinc-700" />
+
+                    @if ($element['type'] === 'text')
+                        <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                            <flux:select wire:model="elements.{{ $index }}.style.font_family"
+                                label="{{ __('Font family') }}">
+                                @foreach ($this->fontFamilies() as $family => $label)
+                                    <flux:select.option :value="$family">{{ __($label) }}</flux:select.option>
+                                @endforeach
+                            </flux:select>
+                            <div class="self-center">
+                                <flux:checkbox wire:model="elements.{{ $index }}.style.bold"
+                                    label="{{ __('Bold') }}" />
+                            </div>
+                            <div class="self-center">
+                                <flux:checkbox wire:model="elements.{{ $index }}.style.italic"
+                                    label="{{ __('Italic') }}" />
+                            </div>
+                            <div class="self-center">
+                                <flux:checkbox wire:model="elements.{{ $index }}.style.underline"
+                                    label="{{ __('Underlined') }}" />
+                            </div>
+                        </div>
+                        <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+
+                            <flux:input wire:model="elements.{{ $index }}.style.font_size" type="number"
+                                label="{{ __('Font size') }}" min="1" max="512" />
+                            <flux:field>
+                                <flux:label>{{ __('Text color (HEX)') }}</flux:label>
+                                <flux:input.group>
+                                    <flux:input wire:model="elements.{{ $index }}.style.color"
+                                        placeholder="#000000" />
+                                    <flux:dropdown position="bottom" align="end">
+                                        <flux:button type="button" variant="outline" icon="chevron-down"
+                                            aria-label="{{ __('Choose logical color') }}"
+                                            title="{{ __('Choose logical color') }}" />
+                                        <flux:menu>
+                                            @foreach ($this->logicalColors() as $color => $label)
+                                                <flux:menu.item as="button" type="button"
+                                                    wire:click="setLogicalColor({{ $index }}, '{{ $color }}')"
+                                                    data-editor-change="true">
+                                                    {{ $label }}
+                                                </flux:menu.item>
+                                            @endforeach
+                                        </flux:menu>
+                                    </flux:dropdown>
+                                </flux:input.group>
+                                <flux:error name="elements.{{ $index }}.style.color" />
+                            </flux:field>
+                            <flux:select wire:model="elements.{{ $index }}.style.align"
+                                label="{{ __('Horizontal alignment') }}">
+                                <flux:select.option value="left">{{ __('Left') }}</flux:select.option>
+                                <flux:select.option value="center">{{ __('Center') }}</flux:select.option>
+                                <flux:select.option value="right">{{ __('Right') }}</flux:select.option>
+                            </flux:select>
+                            <flux:select wire:model="elements.{{ $index }}.style.vertical_align"
+                                label="{{ __('Vertical alignment') }}">
+                                <flux:select.option value="top">{{ __('Top') }}</flux:select.option>
+                                <flux:select.option value="middle">{{ __('Middle') }}</flux:select.option>
+                                <flux:select.option value="bottom">{{ __('Bottom') }}</flux:select.option>
+                            </flux:select>
+                        </div>
+                        <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                            <flux:input wire:model="elements.{{ $index }}.style.character_spacing"
+                                type="number" step="any" label="{{ __('Character spacing (px)') }}"
+                                min="-20" max="100" />
+                            <flux:input wire:model="elements.{{ $index }}.style.line_spacing" type="number"
+                                label="{{ __('Line spacing (px)') }}" min="0" max="100" />
+                            <flux:input wire:model="elements.{{ $index }}.style.max_lines" type="number"
+                                label="{{ __('Maximum lines') }}" min="1" max="100" />
+                            <div class="self-center">
+                                <flux:checkbox wire:model="elements.{{ $index }}.style.wrap"
+                                    label="{{ __('Wrap text') }}" />
+                            </div>
+                        </div>
+                        <flux:textarea wire:model="elements.{{ $index }}.settings.text"
+                            label="{{ __('Text') }}" maxlength="4000" />
+                    @else
+                        <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                            <flux:input wire:model="elements.{{ $index }}.style.font_size" type="number"
+                                label="{{ __('Font size') }}" min="1" max="512" />
+                            <flux:field>
+                                <flux:label>{{ __('Text color (HEX)') }}</flux:label>
+                                <flux:input.group>
+                                    <flux:input wire:model="elements.{{ $index }}.style.color"
+                                        placeholder="#000000" />
+                                    <flux:dropdown position="bottom" align="end">
+                                        <flux:button type="button" variant="outline" icon="chevron-down"
+                                            aria-label="{{ __('Choose logical color') }}"
+                                            title="{{ __('Choose logical color') }}" />
+                                        <flux:menu>
+                                            @foreach ($this->logicalColors() as $color => $label)
+                                                <flux:menu.item as="button" type="button"
+                                                    wire:click="setLogicalColor({{ $index }}, '{{ $color }}')"
+                                                    data-editor-change="true">
+                                                    {{ $label }}
+                                                </flux:menu.item>
+                                            @endforeach
+                                        </flux:menu>
+                                    </flux:dropdown>
+                                </flux:input.group>
+                                <flux:error name="elements.{{ $index }}.style.color" />
+                            </flux:field>
+                            <flux:select wire:model="elements.{{ $index }}.style.align"
+                                label="{{ __('Horizontal alignment') }}">
+                                <flux:select.option value="left">{{ __('Left') }}</flux:select.option>
+                                <flux:select.option value="center">{{ __('Center') }}</flux:select.option>
+                                <flux:select.option value="right">{{ __('Right') }}</flux:select.option>
+                            </flux:select>
+                            <div class="flex flex-wrap items-end gap-4">
+                                <flux:checkbox wire:model="elements.{{ $index }}.style.bold"
+                                    label="{{ __('Bold') }}" />
+                                <flux:checkbox wire:model="elements.{{ $index }}.style.italic"
+                                    label="{{ __('Italic') }}" />
+                            </div>
+                        </div>
+                    @endif
+
+                    @if ($element['type'] !== 'text')
+                        <div class="mt-4">
+                            @if ($element['type'] === 'datetime')
+                                <div class="grid gap-4 sm:grid-cols-2">
+                                    <flux:select wire:model="elements.{{ $index }}.settings.format"
+                                        label="{{ __('Date/time value') }}">
+                                        <flux:select.option value="weekday">{{ __('Weekday') }}</flux:select.option>
+                                        <flux:select.option value="date">{{ __('Date') }}</flux:select.option>
+                                        <flux:select.option value="time">{{ __('Time') }}</flux:select.option>
+                                        <flux:select.option value="datetime">{{ __('Date and time') }}
+                                        </flux:select.option>
+                                    </flux:select>
+                                    <flux:input wire:model="elements.{{ $index }}.settings.prefix"
+                                        label="{{ __('Literal prefix') }}" maxlength="100" />
+                                </div>
+                            @elseif ($element['type'] === 'news')
+                                <div class="grid gap-4 sm:grid-cols-2">
+                                    <flux:input wire:model="elements.{{ $index }}.settings.source"
+                                        label="{{ __('Data source key') }}" maxlength="150" />
+                                    <flux:input wire:model="elements.{{ $index }}.settings.items"
+                                        type="number" label="{{ __('Number of items') }}" min="1"
+                                        max="20" />
+                                </div>
+                            @elseif ($element['type'] === 'weather')
+                                <div class="grid gap-4 sm:grid-cols-2">
+                                    <flux:input wire:model="elements.{{ $index }}.settings.location"
+                                        label="{{ __('Location') }}" maxlength="150" />
+                                    <flux:select wire:model="elements.{{ $index }}.settings.units"
+                                        label="{{ __('Units') }}">
+                                        <flux:select.option value="metric">{{ __('Metric') }}</flux:select.option>
+                                        <flux:select.option value="imperial">{{ __('Imperial') }}
+                                        </flux:select.option>
+                                    </flux:select>
+                                </div>
+                            @elseif ($element['type'] === 'calendar')
+                                <div class="grid gap-4 sm:grid-cols-2">
+                                    <flux:input wire:model="elements.{{ $index }}.settings.source"
+                                        label="{{ __('Calendar source key') }}" maxlength="150" />
+                                    <flux:input wire:model="elements.{{ $index }}.settings.days"
+                                        type="number" label="{{ __('Days to show') }}" min="1"
+                                        max="30" />
+                                </div>
+                            @elseif ($element['type'] === 'image')
+                                <div class="grid gap-4 sm:grid-cols-2">
+                                    <flux:input wire:model="elements.{{ $index }}.settings.asset"
+                                        label="{{ __('Content asset path') }}" maxlength="255" />
+                                    <flux:select wire:model="elements.{{ $index }}.settings.mode"
+                                        label="{{ __('Image display mode') }}">
+                                        <flux:select.option value="contain">{{ __('Contain') }}</flux:select.option>
+                                        <flux:select.option value="cover">{{ __('Cover') }}</flux:select.option>
+                                        <flux:select.option value="crop">{{ __('Crop') }}</flux:select.option>
+                                        <flux:select.option value="fit">{{ __('Fit') }}</flux:select.option>
+                                    </flux:select>
+                                </div>
+                            @elseif ($element['type'] === 'shape')
+                                <div class="grid gap-4 sm:grid-cols-2">
+                                    <flux:select wire:model="elements.{{ $index }}.settings.shape"
+                                        label="{{ __('Shape') }}">
+                                        <flux:select.option value="rectangle">{{ __('Rectangle') }}
+                                        </flux:select.option>
+                                        <flux:select.option value="circle">{{ __('Circle') }}</flux:select.option>
+                                        <flux:select.option value="line">{{ __('Line') }}</flux:select.option>
+                                        <flux:select.option value="polygon">{{ __('Polygon') }}</flux:select.option>
+                                        <flux:select.option value="star">{{ __('Star') }}</flux:select.option>
+                                    </flux:select>
+                                    <flux:input wire:model="elements.{{ $index }}.settings.fill_color"
+                                        label="{{ __('Fill color') }}" placeholder="#000000" />
+                                    <flux:input wire:model="elements.{{ $index }}.settings.stroke_color"
+                                        label="{{ __('Stroke color') }}" placeholder="#000000" />
+                                    <flux:input wire:model="elements.{{ $index }}.settings.stroke_width"
+                                        type="number" label="{{ __('Stroke width') }}" min="1"
+                                        max="100" />
+                                </div>
+                            @elseif ($element['type'] === 'icon')
+                                <flux:input wire:model="elements.{{ $index }}.settings.icon"
+                                    label="{{ __('Lucide icon name') }}" maxlength="100" />
+                            @elseif (in_array($element['type'], ['qr', 'barcode'], true))
+                                <div class="grid gap-4 sm:grid-cols-2">
+                                    <flux:input wire:model="elements.{{ $index }}.settings.value"
+                                        label="{{ __('Code value') }}" maxlength="2000" />
+                                    @if ($element['type'] === 'barcode')
+                                        <flux:select wire:model="elements.{{ $index }}.settings.format"
+                                            label="{{ __('Barcode format') }}">
+                                            <flux:select.option value="code128">Code 128</flux:select.option>
+                                            <flux:select.option value="ean13">EAN-13</flux:select.option>
+                                        </flux:select>
+                                    @endif
+                                </div>
+                            @elseif ($element['type'] === 'chart')
+                                <div class="grid gap-4 sm:grid-cols-2">
+                                    <flux:select wire:model="elements.{{ $index }}.settings.chart_type"
+                                        label="{{ __('Chart type') }}">
+                                        <flux:select.option value="bar">{{ __('Bar') }}</flux:select.option>
+                                        <flux:select.option value="line">{{ __('Line') }}</flux:select.option>
+                                        <flux:select.option value="pie">{{ __('Pie') }}</flux:select.option>
+                                    </flux:select>
+                                    <flux:input wire:model="elements.{{ $index }}.settings.data"
+                                        label="{{ __('Data values') }}" maxlength="2000" />
+                                </div>
+                            @endif
+                        </div>
+                    @endif
+                </article>
+            @empty
+                <div
+                    class="rounded-xl border border-dashed border-zinc-300 p-8 text-center text-zinc-500 dark:border-zinc-700">
+                    {{ __('No elements yet. Add an element to begin building this content.') }}
                 </div>
+            @endforelse
 
-                <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                    <flux:input wire:model.live="displayCheckWidth" type="number" label="{{ __('Display width') }}"
-                        min="1" max="4000" required />
-                    <flux:input wire:model.live="displayCheckHeight" type="number" label="{{ __('Display height') }}"
-                        min="1" max="4000" required />
-                </div>
+            <flux:button variant="outline" icon="plus" wire:click="addElement" data-editor-change="true">
+                {{ __('Add element') }}
+            </flux:button>
+        </div>
 
-                <flux:button type="button" wire:click="checkDisplayCompatibility">
-                    {{ __('Check') }}
-                </flux:button>
+        <aside class="flex flex-col gap-4">
+            <div class="rounded-xl border border-zinc-200 p-4 dark:border-zinc-700">
+                <flux:heading size="lg">{{ __('Layout preview') }}</flux:heading>
+                <flux:subheading>
+                    {{ __('This preview is rendered as a PNG with the selected fonts and typography settings.') }}
+                </flux:subheading>
 
-                @if ($displayCheckResult !== null)
-                    <div role="status" aria-live="polite" class="space-y-3 rounded-xl border p-4">
-                        <p
-                            class="{{ $displayCheckResult['compatible'] ? 'font-semibold text-green-700 dark:text-green-400' : 'font-semibold text-red-700 dark:text-red-400' }}">
-                            {{ $displayCheckResult['compatible'] ? __('Display OK') : __('Display not OK') }}
-                        </p>
-                        <dl class="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                            <div>
-                                <dt class="text-sm text-zinc-500">{{ __('Allowed display width') }}</dt>
-                                <dd class="font-medium">{{ $allowedWidthMin }} - {{ $allowedWidthMax }} px</dd>
-                            </div>
-                            <div>
-                                <dt class="text-sm text-zinc-500">{{ __('Allowed display height') }}</dt>
-                                <dd class="font-medium">{{ $allowedHeightMin }} - {{ $allowedHeightMax }} px</dd>
-                            </div>
-                            <div>
-                                <dt class="text-sm text-zinc-500">{{ __('Required aspect ratio') }}</dt>
-                                <dd class="font-medium">{{ $this->baseAspectRatio() ?? '-' }}</dd>
-                            </div>
-                            <div>
-                                <dt class="text-sm text-zinc-500">{{ __('Accept tolerance') }}</dt>
-                                <dd class="font-medium">
-                                    {{ number_format($aspectRatioTolerance, 2, '.', '') }}%
-                                </dd>
-                            </div>
-                            <div>
-                                <dt class="text-sm text-zinc-500">{{ __('Actual aspect ratio') }}</dt>
-                                <dd class="font-medium">{{ $displayCheckResult['aspectRatio'] }}</dd>
-                            </div>
-                            <div>
-                                <dt class="text-sm text-zinc-500">{{ __('Deviation') }}</dt>
-                                <dd class="font-medium">
-                                    {{ number_format($displayCheckResult['deviation'], 2, '.', '') }}%
-                                    {{ $displayCheckResult['reference'] === 'configured' ? __('from configured aspect ratio') : __('from base content ratio') }}
-                                </dd>
-                            </div>
-                        </dl>
-                        @if (! $displayCheckResult['compatible'])
-                            <ul class="list-inside list-disc space-y-1 text-sm text-red-700 dark:text-red-400">
-                                @if ($displayCheckWidth < $allowedWidthMin)
-                                    <li>{{ __('Display width too low; min. :min px allowed.', ['min' => $allowedWidthMin]) }}</li>
-                                @endif
-                                @if ($displayCheckWidth > $allowedWidthMax)
-                                    <li>{{ __('Display width too high; max. :max px allowed.', ['max' => $allowedWidthMax]) }}</li>
-                                @endif
-                                @if ($displayCheckHeight < $allowedHeightMin)
-                                    <li>{{ __('Display height too low; min. :min px allowed.', ['min' => $allowedHeightMin]) }}</li>
-                                @endif
-                                @if ($displayCheckHeight > $allowedHeightMax)
-                                    <li>{{ __('Display height too high; max. :max px allowed.', ['max' => $allowedHeightMax]) }}</li>
-                                @endif
-                                @if ($displayCheckResult['deviation'] > $aspectRatioTolerance)
-                                    <li>{{ __('Aspect ratio deviation exceeds the accepted tolerance.') }}</li>
-                                @endif
-                            </ul>
-                        @endif
+                @if ($this->isPreviewCurrent() && $this->previewImageUrl() !== null)
+                    <div class="mt-4 overflow-auto rounded-lg bg-zinc-100 p-3 dark:bg-zinc-900">
+                        <x-content-layout-canvas :src="$this->previewImageUrl()" :width="$this->previewWidth()" :height="$this->previewHeight()"
+                            show-canvas-border />
+                    </div>
+                @else
+                    <div
+                        class="mt-4 rounded-lg border border-dashed border-zinc-300 p-6 text-center text-sm text-zinc-500 dark:border-zinc-700">
+                        {{ __('Press Preview to inspect the current element positions.') }}
                     </div>
                 @endif
 
-                <div class="flex justify-end">
-                    <flux:modal.close>
-                        <flux:button variant="ghost">{{ __('Close') }}</flux:button>
-                    </flux:modal.close>
+                <div class="mt-4 flex flex-wrap gap-3">
+                    <flux:button variant="outline" icon="eye" wire:click="preview">
+                        {{ __('Preview') }}
+                    </flux:button>
+                    <flux:button variant="outline" icon="eye" wire:click="openFinalView"
+                        data-navigation-approved="true">
+                        {{ __('Final view') }}
+                    </flux:button>
                 </div>
             </div>
-        </flux:modal>
+
+            @can('create', App\Models\Content::class)
+                <details class="rounded-xl border border-zinc-200 p-4 dark:border-zinc-700">
+                    <summary class="cursor-pointer font-medium">{{ __('Save as new content') }}</summary>
+                    <form wire:submit="saveAsNew" x-on:submit="navigationApproved = true"
+                        class="mt-4 flex flex-col gap-4">
+                        <flux:input wire:model="newContentName" label="{{ __('New content name') }}" required
+                            maxlength="150" />
+                        <flux:button type="submit" variant="outline" :disabled="! $this->isPreviewCurrent()">
+                            {{ __('Create copy') }}
+                        </flux:button>
+                    </form>
+                </details>
+            @endcan
+        </aside>
     </div>
+
+    <flux:modal name="unsaved-navigation" wire:model="showNavigationConfirmation" :dismissible="false"
+        :escapable="false" :closable="false" class="md:min-w-md">
+        <div class="space-y-6">
+            <div class="space-y-2">
+                <flux:heading size="lg">{{ __('Unsaved changes') }}</flux:heading>
+                <flux:text>
+                    {{ __('Discard your changes and leave, or stay to save them.') }}
+                </flux:text>
+            </div>
+
+            @if ($errors->any())
+                <flux:callout variant="danger">
+                    <ul class="list-inside list-disc space-y-1">
+                        @foreach ($errors->all() as $message)
+                            <li>{{ $message }}</li>
+                        @endforeach
+                    </ul>
+                </flux:callout>
+            @endif
+
+            <div class="flex flex-wrap justify-end gap-3">
+                <flux:button variant="outline" wire:click="stayOnEditor">
+                    {{ __('Stay') }}
+                </flux:button>
+                <flux:button variant="danger" wire:click="discardChangesAndContinue" data-navigation-approved="true">
+                    {{ __('Discard changes') }}
+                </flux:button>
+            </div>
+        </div>
+    </flux:modal>
 </section>

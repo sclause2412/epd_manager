@@ -89,7 +89,8 @@ See `.env.example` for the complete list of environment variables.
 - `/settings/appearance` — appearance preferences
 - `/settings/security` — authenticated security, passkey, and two-factor settings
 - `/contents` — content overview for authorized users
-- `/contents/{content}/editor` — content editor
+- `/contents/{content}/editor` — edit content elements
+- `/contents/{content}/settings` — content settings
 - `/setup` — setup overview for assigned contents
 
 ## EPD2 Display API
@@ -102,6 +103,15 @@ through the `X-API-Key` header or in `API_KEY`/`api_key` for POST requests.
 
 Display profiles and logical colors are stored in the database. Supported example
 logical colors are `white`, `black`, `red`, and `yellow`.
+
+Managed text fonts are bundled under `resources/fonts/` (Lato, Tinos, and
+Cousine, including regular, bold, italic, and bold-italic variants). Each
+family directory includes its SIL Open Font License.
+
+Content previews and the example display API use the project-owned
+`RasterPainter` and `RasterImage` contracts, implemented with Intervention
+Image and its GD driver. GD with FreeType support is required for the current
+implementation; rendering backends can be replaced behind these contracts.
 
 ## Scheduled Tasks
 

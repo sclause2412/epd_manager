@@ -6,12 +6,17 @@ namespace App\Providers;
 
 use App\Models\Content;
 use App\Policies\ContentPolicy;
+use App\Services\Epd2\InterventionRasterPainter;
+use App\Services\Epd2\RasterPainter;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\Date;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\ServiceProvider;
 use Illuminate\Validation\Rules\Password;
+use Intervention\Image\Drivers\Gd\Driver;
+use Intervention\Image\ImageManager;
+use Intervention\Image\Interfaces\ImageManagerInterface;
 
 final class AppServiceProvider extends ServiceProvider
 {
@@ -20,7 +25,8 @@ final class AppServiceProvider extends ServiceProvider
      */
     public function register(): void
     {
-        //
+        $this->app->singleton(ImageManagerInterface::class, fn (): ImageManagerInterface => ImageManager::usingDriver(Driver::class));
+        $this->app->bind(RasterPainter::class, InterventionRasterPainter::class);
     }
 
     /**

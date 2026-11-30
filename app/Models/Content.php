@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Models;
 
+use Carbon\CarbonInterface;
 use Database\Factories\ContentFactory;
 use Illuminate\Database\Eloquent\Attributes\Fillable;
 use Illuminate\Database\Eloquent\Concerns\HasUlids;
@@ -15,6 +16,7 @@ use Illuminate\Database\Eloquent\Relations\Pivot;
 /**
  * @property array<string, mixed>|null $layout
  * @property array<string, mixed>|null $data_source
+ * @property CarbonInterface|null $last_changed_at
  */
 #[Fillable([
     'name',

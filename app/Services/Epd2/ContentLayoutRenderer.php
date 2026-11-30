@@ -1,0 +1,457 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Services\Epd2;
+
+use App\Support\ContentDimensionValidator;
+use RuntimeException;
+
+final class ContentLayoutRenderer
+{
+    private const ANCHORS = [
+        'top-left' => [0.0, 0.0],
+        'top-center' => [0.5, 0.0],
+        'top-right' => [1.0, 0.0],
+        'center-left' => [0.0, 0.5],
+        'center' => [0.5, 0.5],
+        'center-right' => [1.0, 0.5],
+        'bottom-left' => [0.0, 1.0],
+        'bottom-center' => [0.5, 1.0],
+        'bottom-right' => [1.0, 1.0],
+    ];
+
+    public function __construct(private readonly RasterPainter $painter) {}
+
+    /**
+     * @param  array<int, mixed>  $elements
+     */
+    public function render(
+        array $elements,
+        int $width,
+        int $height,
+        int $rotation = 0,
+        bool $showElementBounds = false,
+    ): string {
+        ContentDimensionValidator::validateBaseDimensions($width, $height);
+        throw_unless(in_array($rotation, [0, 90, 180, 270], true), RuntimeException::class, 'Invalid content rotation.');
+
+        $canvas = $this->painter->canvas($width, $height, false);
+
+        foreach ($elements as $element) {
+            throw_unless(is_array($element), RuntimeException::class, 'Content layout elements must contain objects.');
+
+            if (($element['enabled'] ?? true) === false) {
+                continue;
+            }
+
+            $this->renderElement($canvas, $element);
+        }
+
+        if ($showElementBounds) {
+            foreach ($elements as $element) {
+                if (($element['enabled'] ?? true) !== false) {
+                    $this->renderElementBounds($canvas, $element);
+                }
+            }
+        }
+
+        if ($rotation !== 0) {
+            $canvas->rotate($rotation, '#ffffff');
+        }
+
+        $png = $canvas->png();
+        throw_unless(str_starts_with($png, "\x89PNG\r\n\x1a\n"), RuntimeException::class, 'Could not read the encoded content preview image.');
+
+        return $png;
+    }
+
+    /**
+     * @param  array<array-key, mixed>  $element
+     */
+    private function renderElementBounds(RasterImage $canvas, array $element): void
+    {
+        $width = $this->boundedInteger($element['width'] ?? 160, 1, 4000, 'element width');
+        $height = $this->boundedInteger($element['height'] ?? 48, 1, 4000, 'element height');
+        $layer = $this->painter->canvas($width, $height, true);
+
+        $this->drawElementBorder($layer, '#808080');
+        $this->compositeElement(
+            $canvas,
+            $layer,
+            $width,
+            $height,
+            $this->boundedNumber($element['x'] ?? 0, -4000, 4000, 'element x position'),
+            $this->boundedNumber($element['y'] ?? 0, -4000, 4000, 'element y position'),
+            is_string($element['anchor'] ?? null) ? $element['anchor'] : 'top-left',
+            $this->boundedNumber($element['rotation'] ?? 0, -3600, 3600, 'element rotation'),
+        );
+    }
+
+    private function drawElementBorder(RasterImage $layer, string $color): void
+    {
+        $width = $layer->width();
+        $height = $layer->height();
+        $left = $width > 2 ? 1 : 0;
+        $right = $width > 2 ? $width - 2 : $width - 1;
+        $top = $height > 2 ? 1 : 0;
+        $bottom = $height > 2 ? $height - 2 : $height - 1;
+
+        for ($x = $left; $x <= $right; $x += 8) {
+            $end = min($x + 3, $right);
+            $this->painter->line($layer, $x, $top, $end, $top, $color);
+            $this->painter->line($layer, $x, $bottom, $end, $bottom, $color);
+        }
+
+        for ($y = $top; $y <= $bottom; $y += 8) {
+            $end = min($y + 3, $bottom);
+            $this->painter->line($layer, $left, $y, $left, $end, $color);
+            $this->painter->line($layer, $right, $y, $right, $end, $color);
+        }
+    }
+
+    /**
+     * @param  array<array-key, mixed>  $element
+     */
+    private function renderElement(RasterImage $canvas, array $element): void
+    {
+        $elementWidth = $this->boundedInteger($element['width'] ?? 160, 1, 4000, 'element width');
+        $elementHeight = $this->boundedInteger($element['height'] ?? 48, 1, 4000, 'element height');
+        $layer = $this->painter->canvas($elementWidth, $elementHeight, true);
+        $settings = is_array($element['settings'] ?? null) ? $element['settings'] : [];
+        $style = is_array($element['style'] ?? null) ? $element['style'] : [];
+        $type = is_string($element['type'] ?? null) ? $element['type'] : 'text';
+
+        if ($type === 'shape') {
+            $this->drawShape($layer, $settings);
+        } else {
+            $this->drawText($layer, $this->elementText($type, $settings), $style);
+        }
+        $this->compositeElement(
+            $canvas,
+            $layer,
+            $elementWidth,
+            $elementHeight,
+            $this->boundedNumber($element['x'] ?? 0, -4000, 4000, 'element x position'),
+            $this->boundedNumber($element['y'] ?? 0, -4000, 4000, 'element y position'),
+            is_string($element['anchor'] ?? null) ? $element['anchor'] : 'top-left',
+            $this->boundedNumber($element['rotation'] ?? 0, -3600, 3600, 'element rotation'),
+        );
+    }
+
+    /**
+     * @param  array<array-key, mixed>  $style
+     */
+    private function drawText(RasterImage $layer, string $text, array $style): void
+    {
+        if ($text === '') {
+            return;
+        }
+
+        $fontFamily = is_string($style['font_family'] ?? null) ? $style['font_family'] : 'lato';
+        $bold = filter_var($style['bold'] ?? false, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE) ?? false;
+        $italic = filter_var($style['italic'] ?? false, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE) ?? false;
+        $fontPath = ManagedFontCatalog::path($fontFamily, $bold, $italic);
+        $fontSize = $this->boundedInteger($style['font_size'] ?? 24, 1, 512, 'font size');
+        $lineSpacing = $this->boundedInteger($style['line_spacing'] ?? 0, 0, 100, 'line spacing');
+        $characterSpacing = $this->boundedNumber($style['character_spacing'] ?? 0, -20, 100, 'character spacing');
+        $wrap = filter_var($style['wrap'] ?? true, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE) ?? true;
+        $maxLines = isset($style['max_lines'])
+            ? $this->boundedInteger($style['max_lines'], 1, 100, 'maximum line count')
+            : null;
+        $lines = $this->wrapText($text, $layer->width(), $fontPath, $fontSize, $characterSpacing, $wrap);
+        if ($maxLines !== null) {
+            $lines = array_slice($lines, 0, $maxLines);
+        }
+
+        $verticalAlign = is_string($style['vertical_align'] ?? null) ? $style['vertical_align'] : 'top';
+        $horizontalAlign = is_string($style['align'] ?? null) ? $style['align'] : 'left';
+        $underline = filter_var($style['underline'] ?? false, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE) ?? false;
+        $probe = $this->textBounds('Ag', $fontPath, $fontSize);
+        $ascent = max(0, -$probe['top']);
+        $descent = max(0, $probe['bottom']);
+        $lineHeight = $fontSize + $lineSpacing;
+        $blockHeight = $ascent + $descent + (max(0, count($lines) - 1) * $lineHeight);
+        $top = match ($verticalAlign) {
+            'middle' => ($layer->height() - $blockHeight) / 2,
+            'bottom' => $layer->height() - $blockHeight,
+            default => 0,
+        };
+        $color = $this->stringValue($style['color'] ?? '#000000', 'text color');
+
+        foreach ($lines as $index => $line) {
+            $lineWidth = $this->textWidth($line, $fontPath, $fontSize, $characterSpacing);
+            $x = match ($horizontalAlign) {
+                'center' => ($layer->width() - $lineWidth) / 2,
+                'right' => $layer->width() - $lineWidth,
+                default => 0,
+            };
+            $baseline = (int) round($top + $ascent + ($index * $lineHeight));
+            $this->drawTextLine($layer, $line, $x, $baseline, $fontPath, $fontSize, $characterSpacing, $color, $underline);
+        }
+    }
+
+    /**
+     * @return array<int, string>
+     */
+    private function wrapText(
+        string $text,
+        int $maxWidth,
+        string $fontPath,
+        int $fontSize,
+        float $characterSpacing,
+        bool $wrap,
+    ): array {
+        $paragraphs = preg_split('/\R/u', $text);
+        throw_unless(is_array($paragraphs), RuntimeException::class, 'Text contains invalid UTF-8 data.');
+
+        $lines = [];
+        foreach ($paragraphs as $paragraph) {
+            if (! $wrap) {
+                $lines[] = $paragraph;
+
+                continue;
+            }
+
+            $words = preg_split('/\s+/u', trim($paragraph), -1, PREG_SPLIT_NO_EMPTY);
+            throw_unless(is_array($words), RuntimeException::class, 'Text contains invalid UTF-8 data.');
+            if ($words === []) {
+                $lines[] = '';
+
+                continue;
+            }
+
+            $line = '';
+            foreach ($words as $word) {
+                $candidate = $line === '' ? $word : $line.' '.$word;
+                if ($line === '' || $this->textWidth($candidate, $fontPath, $fontSize, $characterSpacing) <= $maxWidth) {
+                    if ($this->textWidth($candidate, $fontPath, $fontSize, $characterSpacing) <= $maxWidth) {
+                        $line = $candidate;
+
+                        continue;
+                    }
+                } else {
+                    $lines[] = $line;
+                    $line = '';
+                }
+
+                $chunks = $this->splitLongWord($word, $maxWidth, $fontPath, $fontSize, $characterSpacing);
+                foreach (array_slice($chunks, 0, -1) as $chunk) {
+                    $lines[] = $chunk;
+                }
+                $line = end($chunks) ?: '';
+            }
+
+            if ($line !== '') {
+                $lines[] = $line;
+            }
+        }
+
+        return $lines === [] ? [''] : $lines;
+    }
+
+    /**
+     * @return array<int, string>
+     */
+    private function splitLongWord(string $word, int $maxWidth, string $fontPath, int $fontSize, float $characterSpacing): array
+    {
+        $characters = $this->graphemes($word);
+
+        $chunks = [];
+        $chunk = '';
+        foreach ($characters as $character) {
+            $candidate = $chunk.$character;
+            if ($chunk !== '' && $this->textWidth($candidate, $fontPath, $fontSize, $characterSpacing) > $maxWidth) {
+                $chunks[] = $chunk;
+                $chunk = $character;
+            } else {
+                $chunk = $candidate;
+            }
+        }
+
+        if ($chunk !== '') {
+            $chunks[] = $chunk;
+        }
+
+        return $chunks === [] ? [''] : $chunks;
+    }
+
+    private function textWidth(string $text, string $fontPath, int $fontSize, float $characterSpacing): float
+    {
+        $characters = $this->graphemes($text);
+        if ($characters === []) {
+            return 0;
+        }
+
+        $width = 0.0;
+        foreach ($characters as $character) {
+            $bounds = $this->textBounds($character, $fontPath, $fontSize);
+            $width += $bounds['right'] - $bounds['left'];
+        }
+
+        return $width + (max(0, count($characters) - 1) * $characterSpacing);
+    }
+
+    private function drawTextLine(
+        RasterImage $image,
+        string $text,
+        float $x,
+        int $baseline,
+        string $fontPath,
+        int $fontSize,
+        float $characterSpacing,
+        string $color,
+        bool $underline,
+    ): void {
+        $characters = $this->graphemes($text);
+        $startX = $x;
+
+        foreach ($characters as $character) {
+            $bounds = $this->textBounds($character, $fontPath, $fontSize);
+            $this->painter->text(
+                $image,
+                $character,
+                (int) round($x - $bounds['left']),
+                $baseline,
+                $fontPath,
+                $fontSize,
+                $color,
+            );
+            $x += ($bounds['right'] - $bounds['left']) + $characterSpacing;
+        }
+
+        $endX = $x - $characterSpacing;
+        if ($underline && $characters !== [] && $endX > $startX) {
+            $descent = max(0, $this->textBounds('g', $fontPath, $fontSize)['bottom']);
+            $underlineY = $baseline + $descent + 1;
+            $this->painter->line($image, (int) round($startX), $underlineY, (int) round($endX), $underlineY, $color);
+        }
+    }
+
+    /**
+     * @return array{left: int, right: int, top: int, bottom: int}
+     */
+    private function textBounds(string $text, string $fontPath, int $fontSize): array
+    {
+        return $this->painter->textBounds($text, $fontPath, $fontSize);
+    }
+
+    /**
+     * @return array<int, string>
+     */
+    private function graphemes(string $text): array
+    {
+        $count = preg_match_all('/\X/u', $text, $matches);
+        throw_unless($count !== false, RuntimeException::class, 'Text contains invalid UTF-8 data.');
+
+        return $matches[0];
+    }
+
+    /**
+     * @param  array<array-key, mixed>  $settings
+     */
+    private function elementText(string $type, array $settings): string
+    {
+        return match ($type) {
+            'text' => $this->stringValue($settings['text'] ?? '', 'text content'),
+            'datetime' => trim($this->stringValue($settings['prefix'] ?? '', 'date prefix').' '.$this->stringValue($settings['format'] ?? 'date', 'date format')),
+            'news' => $this->stringValue($settings['source'] ?? 'News', 'news source'),
+            'weather' => $this->stringValue($settings['location'] ?? 'Weather', 'weather location'),
+            'calendar' => $this->stringValue($settings['source'] ?? 'Calendar', 'calendar source'),
+            'image' => 'Image',
+            'icon' => $this->stringValue($settings['icon'] ?? 'Icon', 'icon name'),
+            'qr', 'barcode' => $this->stringValue($settings['value'] ?? '', 'code value'),
+            'chart' => $this->stringValue($settings['chart_type'] ?? 'Chart', 'chart type'),
+            default => ucfirst($type),
+        };
+    }
+
+    /**
+     * @param  array<array-key, mixed>  $settings
+     */
+    private function drawShape(RasterImage $layer, array $settings): void
+    {
+        $width = $layer->width();
+        $height = $layer->height();
+        $fill = $this->stringValue($settings['fill_color'] ?? '#000000', 'shape fill color');
+        $stroke = $this->stringValue($settings['stroke_color'] ?? '#000000', 'shape stroke color');
+        $strokeWidth = $this->boundedInteger($settings['stroke_width'] ?? 1, 1, 100, 'shape stroke width');
+        $shape = is_string($settings['shape'] ?? null) ? $settings['shape'] : 'rectangle';
+
+        $points = in_array($shape, ['polygon', 'star'], true)
+            ? $this->polygonPoints($width, $height, $shape === 'star' ? 10 : 5, $shape === 'star')
+            : [];
+        $this->painter->shape($layer, $shape, $fill, $stroke, $strokeWidth, $points);
+    }
+
+    /**
+     * @return array<int, int>
+     */
+    private function polygonPoints(int $width, int $height, int $count, bool $star): array
+    {
+        $points = [];
+        $centerX = ($width - 1) / 2;
+        $centerY = ($height - 1) / 2;
+        $radiusX = max(0, ($width - 1) / 2);
+        $radiusY = max(0, ($height - 1) / 2);
+
+        for ($index = 0; $index < $count; $index++) {
+            $angle = (-M_PI / 2) + (($index * 2 * M_PI) / $count);
+            $radiusFactor = $star && $index % 2 === 1 ? 0.45 : 1.0;
+            $points[] = (int) round($centerX + (cos($angle) * $radiusX * $radiusFactor));
+            $points[] = (int) round($centerY + (sin($angle) * $radiusY * $radiusFactor));
+        }
+
+        return $points;
+    }
+
+    private function compositeElement(
+        RasterImage $canvas,
+        RasterImage $layer,
+        int $width,
+        int $height,
+        float $x,
+        float $y,
+        string $anchor,
+        float $rotation,
+    ): void {
+        [$anchorX, $anchorY] = self::ANCHORS[$anchor] ?? self::ANCHORS['top-left'];
+        $normalizedRotation = fmod($rotation, 360);
+        if ($normalizedRotation === 0.0) {
+            $left = $x - ($width * $anchorX);
+            $top = $y - ($height * $anchorY);
+        } else {
+            $layer->rotate($normalizedRotation, '#00000000');
+            $radians = deg2rad($normalizedRotation);
+            $relativeX = ($width * $anchorX) - ($width / 2);
+            $relativeY = ($height * $anchorY) - ($height / 2);
+            $rotatedAnchorX = (cos($radians) * $relativeX) - (sin($radians) * $relativeY);
+            $rotatedAnchorY = (sin($radians) * $relativeX) + (cos($radians) * $relativeY);
+            $left = $x - ($layer->width() / 2) - $rotatedAnchorX;
+            $top = $y - ($layer->height() / 2) - $rotatedAnchorY;
+        }
+
+        $canvas->insert($layer, (int) round($left), (int) round($top));
+    }
+
+    private function boundedInteger(mixed $value, int $minimum, int $maximum, string $label): int
+    {
+        throw_if(! is_numeric($value) || (int) $value < $minimum || (int) $value > $maximum || (float) $value !== (float) (int) $value, RuntimeException::class, 'Invalid '.$label.' in content layout.');
+
+        return (int) $value;
+    }
+
+    private function boundedNumber(mixed $value, float $minimum, float $maximum, string $label): float
+    {
+        throw_if(! is_numeric($value) || ! is_finite((float) $value) || (float) $value < $minimum || (float) $value > $maximum, RuntimeException::class, 'Invalid '.$label.' in content layout.');
+
+        return (float) $value;
+    }
+
+    private function stringValue(mixed $value, string $label): string
+    {
+        throw_unless(is_string($value), RuntimeException::class, 'Invalid '.$label.' in content layout.');
+
+        return $value;
+    }
+}

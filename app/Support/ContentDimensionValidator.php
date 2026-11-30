@@ -114,9 +114,7 @@ final class ContentDimensionValidator
 
         $displayAspectRatio = self::normalizeAspectRatio($displayWidth.':'.$displayHeight);
 
-        if ($displayAspectRatio === null) {
-            throw new InvalidArgumentException('Display dimensions must be positive.');
-        }
+        throw_if($displayAspectRatio === null, InvalidArgumentException::class, 'Display dimensions must be positive.');
 
         return [
             'compatible' => self::isCompatible(

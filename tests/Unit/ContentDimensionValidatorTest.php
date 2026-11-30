@@ -45,6 +45,11 @@ test('compatible height ranges use the selected width aspect ratio and tolerance
         ->toBe(['minimum' => 546, 'maximum' => 666]);
 });
 
+test('maximum aspect tolerance permits every supported display height', function (): void {
+    expect(ContentDimensionValidator::calculateCompatibleHeightRange(800, '4:3', 100))
+        ->toBe(['minimum' => 300, 'maximum' => 4000]);
+});
+
 test('compatible height calculation rejects widths with no integer match', function (): void {
     expect(fn () => ContentDimensionValidator::calculateCompatibleHeightRange(1, '16:9', 0))
         ->toThrow(DomainException::class);

@@ -66,8 +66,13 @@ final class DisplayController extends Controller
             return $this->jsonError('Bad Request', 400);
         }
 
+        $colorNames = explode('|', $colorsValue);
+        if (count($colorNames) > 255) {
+            return $this->jsonError('Bad Request', 400);
+        }
+
         $colors = [];
-        foreach (explode('|', $colorsValue) as $colorName) {
+        foreach ($colorNames as $colorName) {
             $colorName = strtolower(trim($colorName));
             if ($colorName === '' || in_array($colorName, $colors, true)) {
                 return $this->jsonError('Bad Request', 400);
@@ -78,10 +83,6 @@ final class DisplayController extends Controller
             }
 
             $colors[] = $colorName;
-        }
-
-        if (count($colors) > 255) {
-            return $this->jsonError('Bad Request', 400);
         }
 
         if (count($colors) === 1 && ! in_array($colors[0], ['black', 'red'], true)) {

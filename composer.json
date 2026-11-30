@@ -10,6 +10,7 @@
     "license": "MIT",
     "require": {
         "php": "^8.3",
+        "intervention/image": "^4.4",
         "laravel/chisel": "^0.1.0",
         "laravel/fortify": "^1.37.2",
         "laravel/framework": "^13.17",
@@ -95,13 +96,13 @@
             "rector --dry-run"
         ],
         "test:unit": [
-            "pest --parallel"
+            "pest"
         ],
         "test:type-coverage": [
-            "pest --type-coverage --min=100 --parallel"
+            "pest --type-coverage --min=100"
         ],
         "test:coverage": [
-            "pest --coverage --min=100 --parallel"
+            "pest --coverage --min=100"
         ],
         "post-autoload-dump": [
             "Illuminate\\Foundation\\ComposerScripts::postAutoloadDump",

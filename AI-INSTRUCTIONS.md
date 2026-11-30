@@ -48,7 +48,8 @@
     Mask secrets in diagnostics and admin interfaces.
 12. **Keep documentation current.** Update the root `README.md` and
     relevant technical documentation when behavior, configuration,
-    setup, or architecture changes.
+    setup, or architecture changes. Record project-specific instructions
+    in this file, not in `.ai/rules`.
 13. **Work incrementally.** Implement coherent vertical slices, run
     focused tests and quality checks, then run the full suite. Do not
     leave placeholder functionality presented as complete.
@@ -113,6 +114,8 @@
 -   English UI only.
 -   Desktop-first, fully responsive, including the editor on small
     screens.
+-   Form field grids use one column by default, two at the `sm`
+    breakpoint, and four at `lg`, while preserving logical field groups.
 -   Support current and previous major versions of Chrome, Edge,
     Firefox, and Safari.
 -   Meet WCAG 2.2 AA.
@@ -642,7 +645,7 @@ user's sessions. - Cancel a critical queued job when safe.
 -   List all existing elements; add/edit/delete via forms.
 -   Element order via up/down buttons only.
 -   Preview beside or below editor depending on available space.
--   Preview before save.
+-   Preview is optional before saving the existing layout.
 -   No drag/drop, object selection handles, resize handles, grouping, or
     layer panel.
 
@@ -680,10 +683,10 @@ user's sessions. - Cancel a critical queued job when safe.
 -   Manual save only; no auto-save.
 -   No local browser autosave or server-side draft autosave.
 -   On internal navigation away from editor, show a dialog:
-    -   Save
     -   Discard changes
     -   Stay
--   Save still requires a successful current preview.
+-   Saving changes requires staying in the editor and using Save layout;
+    a preview is not required.
 -   On tab close/reload, use the browser's unsaved-changes warning where
     supported.
 -   No cross-device draft synchronization.
@@ -710,14 +713,13 @@ user's sessions. - Cancel a critical queued job when safe.
 -   If no relevant editor or external-data changes occurred since a
     successful preview, reuse it.
 -   If relevant editor changes occurred, the old preview is stale;
-    require a new explicit preview.
+    require a new explicit preview to display the updated layout.
 -   External data may use last-good/stale fallback and show a simple
-    notice. This is still a successful preview and can be saved.
--   Actual rendering errors that prevent a successful preview block
-    save.
--   Do not perform extra data-fingerprint revalidation at save time. The
-    required rule is: after relevant editor changes, a new successful
-    preview is mandatory.
+    notice. This is still a successful preview.
+-   Save layout does not require a successful or current preview, even
+    after rendering errors. Save as New still requires a current
+    successful preview.
+-   Do not perform extra data-fingerprint revalidation at save time.
 -   Preview may show QR/barcode readability warnings.
 -   No automatic preview generation.
 
@@ -965,7 +967,8 @@ pipeline as a real display request.
     safe.
 -   Preview shows a visible error marker at the element position and
     understandable message.
--   A hard rendering error that prevents successful preview blocks save.
+-   A hard rendering error that prevents successful preview blocks Save
+    as New, but not Save layout.
 -   Warning-only fallback (e.g. stale external data) may still count as
     successful preview.
 -   Edit users see understandable messages; Admins can inspect technical
@@ -1653,8 +1656,7 @@ WebSockets. - Manual per-source refresh buttons or individual source
 cache clearing. - Public API endpoints beyond the existing display
 protocol. - Display-specific hashes for EPD files. - Mandatory Imagick
 or libvips. - Global supersampling/downsampling as the standard
-rendering method. - Direct SQL. - Hidden automatic preview generation. -
-Saving editor changes without a current successful preview. - Any change
+rendering method. - Direct SQL. - Hidden automatic preview generation. - Any change
 to `backend-example/` without explicit authorization.
 
 ## 23. Implementation priority and delivery discipline
@@ -1668,7 +1670,7 @@ Implement in dependency-aware stages, not as one large untested change:
 3.  Content domain, assignments, tags, CRUD, duplication, and
     navigation.
 4.  Editor configuration model, element forms, optimistic locking,
-    preview/save gate, and conflict UX.
+    optional layout preview, and conflict UX.
 5.  Base rendering engine, raster/text layers, image normalization,
     color management, and golden-master tests.
 6.  Display profiles, logical colors, display simulation, QR/barcode

@@ -47,6 +47,11 @@
     }
 }
 
+button:not(:disabled),
+[role="button"]:not([aria-disabled="true"]):not([disabled]) {
+    cursor: pointer;
+}
+
 [data-flux-field]:not(ui-radio, ui-checkbox) {
     @apply grid gap-2;
 }

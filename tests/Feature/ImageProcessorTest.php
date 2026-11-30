@@ -1,0 +1,154 @@
+<?php
+
+declare(strict_types=1);
+
+use App\Services\Epd2\ExampleImageRenderer;
+use App\Services\Epd2\ImageProcessor;
+use App\Services\Epd2\RasterPainter;
+use App\Support\LogicalColors;
+use Illuminate\Support\Facades\File;
+use Illuminate\Support\Facades\Storage;
+use Intervention\Image\Format;
+use Intervention\Image\Interfaces\ImageManagerInterface;
+
+test('EPD conversion preserves color planes and bit order across byte boundaries', function (): void {
+    $painter = resolve(RasterPainter::class);
+    $image = $painter->canvas(9, 1, false);
+    foreach ([0 => 'black', 1 => 'red', 2 => 'yellow', 7 => 'red', 8 => 'black'] as $x => $color) {
+        $painter->line($image, $x, 0, $x, 0, $color);
+    }
+    $path = tempnam(sys_get_temp_dir(), 'epd-test-');
+    expect($path)->not->toBeFalse();
+    file_put_contents($path, $image->png());
+
+    try {
+        $binary = resolve(ImageProcessor::class)->process($path, 9, 1, ['black', 'red', 'yellow']);
+
+        expect($binary)->toBe(pack('nnC', 9, 1, 3)."\x01\x01\x82\x00\x04\x00");
+    } finally {
+        File::delete($path);
+    }
+});
+
+test('EPD conversion rejects images with incorrect dimensions', function (): void {
+    $path = tempnam(sys_get_temp_dir(), 'epd-test-');
+    expect($path)->not->toBeFalse();
+    file_put_contents($path, resolve(RasterPainter::class)->canvas(2, 1, false)->png());
+
+    try {
+        expect(fn (): string => resolve(ImageProcessor::class)->process($path, 1, 1, ['black']))
+            ->toThrow(RuntimeException::class, 'Generated PNG has the wrong dimensions.');
+    } finally {
+        File::delete($path);
+    }
+});
+
+test('EPD conversion rejects non-PNG images', function (): void {
+    $path = tempnam(sys_get_temp_dir(), 'epd-test-');
+    expect($path)->not->toBeFalse();
+    $jpeg = resolve(ImageManagerInterface::class)->createImage(1, 1)->fill('#ffffff')->encodeUsingFormat(Format::JPEG);
+    file_put_contents($path, (string) $jpeg);
+
+    try {
+        expect(fn (): string => resolve(ImageProcessor::class)->process($path, 1, 1, ['black']))
+            ->toThrow(RuntimeException::class, 'The raster image is not a PNG.');
+    } finally {
+        File::delete($path);
+    }
+});
+
+test('nearest-neighbor resizing preserves pixels when shrinking or enlarging', function (): void {
+    $painter = resolve(RasterPainter::class);
+    $image = $painter->canvas(3, 1, false);
+    $painter->line($image, 0, 0, 0, 0, 'black');
+    $painter->line($image, 1, 0, 1, 0, 'red');
+    $painter->line($image, 2, 0, 2, 0, 'yellow');
+
+    $image->resizeNearest(5, 1);
+    expect(array_map(fn (int $x): int => $image->rgb($x, 0), range(0, 4)))
+        ->toBe([0x000000, 0xFF0000, 0xFF0000, 0xFFFF00, 0xFFFF00]);
+
+    $image->resizeNearest(2, 1);
+    expect([$image->rgb(0, 0), $image->rgb(1, 0)])->toBe([0xFF0000, 0xFFFF00]);
+});
+
+test('raster lines handle reversed endpoints and logical colors reject invalid values', function (): void {
+    $painter = resolve(RasterPainter::class);
+    $image = $painter->canvas(5, 5, false);
+
+    $painter->line($image, 4, 0, 1, 0, 'black');
+    $painter->line($image, 0, 4, 0, 1, 'red');
+
+    expect([$image->rgb(1, 0), $image->rgb(4, 0), $image->rgb(0, 1), $image->rgb(0, 4)])
+        ->toBe([0x000000, 0x000000, 0xFF0000, 0xFF0000]);
+    expect(fn () => LogicalColors::toHex('not-a-color'))
+        ->toThrow(InvalidArgumentException::class, 'Color must be a supported logical color or a six-digit HEX value.');
+});
+
+test('scaled bitmap text preserves the legacy example display pixels', function (): void {
+    $image = resolve(RasterPainter::class)->bitmapText('Hello', 'black');
+
+    $image->resizeNearest(23, 8);
+
+    $pixels = '';
+    for ($y = 0; $y < 8; $y++) {
+        for ($x = 0; $x < 23; $x++) {
+            $pixels .= pack('N', $image->rgb($x, $y));
+        }
+    }
+
+    expect(hash('sha256', $pixels))->toBe('5bd36ddc7e3e90fb27f7677581b968a61b665a1237ba3a193595270e20717f7a');
+});
+
+test('example rendering writes valid PNGs for supported display colors', function (int $contentId, array $colors): void {
+    Storage::fake('local');
+    $path = Storage::disk('local')->path('example.png');
+
+    try {
+        resolve(ExampleImageRenderer::class)->render($path, $contentId, 120, 80, $colors);
+
+        expect(file_get_contents($path))->toStartWith("\x89PNG\r\n\x1a\n");
+    } finally {
+        File::delete($path);
+    }
+})->with([
+    'single black color' => [0, ['black']],
+    'single red color' => [1, ['red']],
+    'single yellow color' => [0, ['yellow']],
+    'multiple colors' => [1, ['black', 'red']],
+]);
+
+test('example rendering rejects invalid dimensions', function (): void {
+    expect(fn () => resolve(ExampleImageRenderer::class)->render('unused.png', 0, 0, 80, ['black']))
+        ->toThrow(RuntimeException::class, 'Invalid example image dimensions.');
+});
+
+test('pixel reads preserve RGB under transparency and reflect subsequent drawing', function (): void {
+    $path = tempnam(sys_get_temp_dir(), 'epd-test-');
+    expect($path)->not->toBeFalse();
+    file_put_contents($path, base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAMAAAABCAYAAAAb4BS0AAAACXBIWXMAAA7EAAAOxAGVKw4bAAAAFUlEQVQImWMwCshjuMTl1i5XofEfABhtBFcc1hoEAAAAAElFTkSuQmCC', true));
+    $painter = resolve(RasterPainter::class);
+
+    try {
+        $image = $painter->readPng($path);
+        expect([$image->rgb(0, 0), $image->rgb(1, 0), $image->rgb(2, 0)])
+            ->toBe([0x32506E, 0xD20A46, 0x1E7828]);
+
+        $original = resolve(ImageManagerInterface::class)->decodePath($path);
+        $image->resizeNearest(6, 1);
+        $decoded = resolve(ImageManagerInterface::class)->decodeBinary($image->png());
+        expect($decoded->colorAt(0, 0)->isClear())->toBeTrue();
+        expect($decoded->colorAt(2, 0)->alpha()->value())->toBe($original->colorAt(1, 0)->alpha()->value());
+        expect([$image->rgb(2, 0), $image->rgb(4, 0)])->toBe([0xD20A46, 0x1E7828]);
+
+        $painter->line($image, 4, 0, 4, 0, 'black');
+        expect($image->rgb(4, 0))->toBe(0);
+
+        $image->rotate(90, '#ffffff');
+        expect($image->width())->toBe(1);
+        expect($image->height())->toBe(6);
+        expect($image->rgb(0, 4))->toBe(0);
+    } finally {
+        File::delete($path);
+    }
+});

@@ -4,11 +4,14 @@ declare(strict_types=1);
 
 namespace App\Services\Epd2;
 
+use App\Support\LogicalColors;
 use RuntimeException;
 
 final class ImageProcessor
 {
     private const HEADER_SIZE = 5;
+
+    public function __construct(private readonly RasterPainter $painter) {}
 
     public static function planeSize(int $width, int $height): int
     {
@@ -29,28 +32,23 @@ final class ImageProcessor
 
         throw_if(count($colors) < 1 || count($colors) > 255, RuntimeException::class, 'Invalid EPD2 color count.');
 
-        $image = @imagecreatefrompng($pngPath);
-        throw_if($image === false, RuntimeException::class, 'Could not read generated PNG.');
-
-        if (imagesx($image) !== $width || imagesy($image) !== $height) {
-            imagedestroy($image);
-
-            throw new RuntimeException('Generated PNG has the wrong dimensions.');
-        }
+        $image = $this->painter->readPng($pngPath);
+        throw_if($image->width() !== $width || $image->height() !== $height, RuntimeException::class, 'Generated PNG has the wrong dimensions.');
 
         $planeSize = self::planeSize($width, $height);
         $planes = [];
         foreach ($colors as $color) {
             $planes[$color] = str_repeat("\0", $planeSize);
         }
+        $palette = $this->palette();
 
         for ($y = 0; $y < $height; $y++) {
             for ($x = 0; $x < $width; $x++) {
-                $rgb = imagecolorat($image, $x, $y);
+                $rgb = $image->rgb($x, $y);
                 $red = ($rgb >> 16) & 0xFF;
                 $green = ($rgb >> 8) & 0xFF;
                 $blue = $rgb & 0xFF;
-                $matchedColor = $this->nearestColor($red, $green, $blue);
+                $matchedColor = $this->nearestColor($red, $green, $blue, $palette);
 
                 if ($matchedColor === 'white' || ! isset($planes[$matchedColor])) {
                     continue;
@@ -62,8 +60,6 @@ final class ImageProcessor
                 $planes[$matchedColor][$byte] = chr(ord($planes[$matchedColor][$byte]) | $bit);
             }
         }
-
-        imagedestroy($image);
 
         $header = pack('nnC', $width, $height, count($colors));
         $binary = $header.implode('', array_map(
@@ -87,20 +83,23 @@ final class ImageProcessor
      */
     private function palette(): array
     {
-        return [
-            'white' => [255, 255, 255],
-            'black' => [0, 0, 0],
-            'red' => [255, 0, 0],
-            'yellow' => [255, 255, 0],
-        ];
+        $palette = [];
+        foreach (['white', 'black', 'red', 'yellow'] as $name) {
+            $palette[$name] = LogicalColors::toRgb($name);
+        }
+
+        return $palette;
     }
 
-    private function nearestColor(int $red, int $green, int $blue): string
+    /**
+     * @param  array<string, array{int, int, int}>  $palette
+     */
+    private function nearestColor(int $red, int $green, int $blue, array $palette): string
     {
         $best = 'white';
         $bestDistance = PHP_INT_MAX;
 
-        foreach ($this->palette() as $name => [$paletteRed, $paletteGreen, $paletteBlue]) {
+        foreach ($palette as $name => [$paletteRed, $paletteGreen, $paletteBlue]) {
             $distance = (($red - $paletteRed) ** 2)
                 + (($green - $paletteGreen) ** 2)
                 + (($blue - $paletteBlue) ** 2);
