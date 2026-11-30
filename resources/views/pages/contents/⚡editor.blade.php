@@ -3,6 +3,7 @@
 use App\Models\Content;
 use App\Models\User;
 use App\Services\Epd2\ContentLayoutRenderer;
+use App\Services\Epd2\DateTimeFormats;
 use App\Services\Epd2\ManagedFontCatalog;
 use App\Services\Epd2\PreviewImageStore;
 use App\Support\LogicalColors;
@@ -18,7 +19,7 @@ new #[Title('Content editor')] class extends Component
 {
     private const ELEMENT_TYPES = [
         'text' => 'Fixed text',
-        'datetime' => 'Date and time (not ready)',
+        'datetime' => 'Date and time',
         'news' => 'News (not ready)',
         'weather' => 'Weather (not ready)',
         'calendar' => 'Calendar (not ready)',
@@ -41,6 +42,8 @@ new #[Title('Content editor')] class extends Component
         'bottom-center' => 'Bottom center',
         'bottom-right' => 'Bottom right',
     ];
+
+    private const LOCALIZED_ELEMENT_TYPES = ['datetime', 'weather', 'calendar', 'news'];
 
     #[Locked]
     public string $contentId = '';
@@ -69,6 +72,9 @@ new #[Title('Content editor')] class extends Component
     public bool $showNavigationConfirmation = false;
 
     public string $contentName = '';
+
+    #[Locked]
+    public string $contentLanguage = 'en';
 
     public int $baseWidth = 800;
 
@@ -153,6 +159,18 @@ new #[Title('Content editor')] class extends Component
         $this->previewSignature = null;
     }
 
+    public function changeDateTimeValue(int $index, string $value): void
+    {
+        $this->authorizeEditor();
+        abort_unless(isset($this->elements[$index]) && $this->elements[$index]['type'] === 'datetime', 404);
+        abort_unless(is_array($this->elements[$index]['settings'] ?? null), 422, 'Element settings must be an array.');
+        abort_unless(array_key_exists($value, DateTimeFormats::VALUES), 422);
+
+        $this->elements[$index]['settings']['date_time_value'] = $value;
+        $this->elements[$index]['settings']['date_time_format'] = DateTimeFormats::FORMATS[$value][0];
+        $this->previewSignature = null;
+    }
+
     public function moveElementUp(int $index): void
     {
         $this->authorizeEditor();
@@ -193,11 +211,15 @@ new #[Title('Content editor')] class extends Component
     public function preview(ContentLayoutRenderer $renderer, PreviewImageStore $previewImages): void
     {
         $content = $this->authorizeEditor();
+        if ($this->contentLanguage !== $content->language) {
+            $this->contentLanguage = $content->language;
+            $this->previewSignature = null;
+        }
         $this->validate($this->elementRules());
         $userId = Auth::id();
         abort_unless(is_string($userId), 403);
 
-        $png = $renderer->render(array_values($this->elements), $this->baseWidth, $this->baseHeight, $this->contentRotation, showElementBounds: true);
+        $png = $renderer->render(array_values($this->elements), $this->baseWidth, $this->baseHeight, $this->contentRotation, showElementBounds: true, language: $content->language);
         $this->renderedPreviewToken = $previewImages->put($content->id, $userId, $png);
         $this->previewSignature = $this->elementsSignature();
     }
@@ -322,11 +344,15 @@ new #[Title('Content editor')] class extends Component
     public function openFinalView(ContentLayoutRenderer $renderer, PreviewImageStore $previewImages): mixed
     {
         $content = $this->authorizeEditor();
+        if ($this->contentLanguage !== $content->language) {
+            $this->contentLanguage = $content->language;
+            $this->previewSignature = null;
+        }
         $this->validate($this->elementRules());
         $userId = Auth::id();
         abort_unless(is_string($userId), 403);
 
-        $png = $renderer->render(array_values($this->elements), $this->baseWidth, $this->baseHeight, $this->contentRotation);
+        $png = $renderer->render(array_values($this->elements), $this->baseWidth, $this->baseHeight, $this->contentRotation, language: $content->language);
         $imageToken = $previewImages->put($content->id, $userId, $png);
         $this->renderedPreviewToken = $imageToken;
         $this->previewSignature = $this->elementsSignature();
@@ -359,12 +385,8 @@ new #[Title('Content editor')] class extends Component
             if (! hash_equals($this->loadedVersion, $this->contentVersion($content))) {
                 $lastChangedAt = $content->last_changed_at;
                 $updatedAt = $content->updated_at;
-                $name = is_string($content->last_editor_name)
-                    ? $content->last_editor_name
-                    : (string) __('Another user');
-                $time = $lastChangedAt instanceof \DateTimeInterface
-                    ? $lastChangedAt->format('Y-m-d H:i:s')
-                    : ($updatedAt instanceof \DateTimeInterface ? $updatedAt->format('Y-m-d H:i:s') : (string) __('an unknown time'));
+                $name = is_string($content->last_editor_name) ? $content->last_editor_name : (string) __('Another user');
+                $time = $lastChangedAt instanceof \DateTimeInterface ? $lastChangedAt->format('Y-m-d H:i:s') : ($updatedAt instanceof \DateTimeInterface ? $updatedAt->format('Y-m-d H:i:s') : (string) __('an unknown time'));
                 $this->conflictMessage = (string) __(':name last saved changes at :time. Reload the latest version before saving.', [
                     'name' => $name,
                     'time' => $time,
@@ -456,9 +478,9 @@ new #[Title('Content editor')] class extends Component
      */
     private function defaultSettings(string $type): array
     {
-        return match ($type) {
+        $settings = match ($type) {
             'text' => ['text' => ''],
-            'datetime' => ['format' => 'date', 'prefix' => ''],
+            'datetime' => ['date_time_value' => 'date', 'date_time_format' => 'Y-m-d', 'prefix' => '', 'suffix' => ''],
             'news' => ['source' => '', 'items' => 5],
             'weather' => ['location' => '', 'units' => 'metric'],
             'calendar' => ['source' => '', 'days' => 7],
@@ -470,6 +492,12 @@ new #[Title('Content editor')] class extends Component
             'chart' => ['chart_type' => 'bar', 'data' => '1,2,3'],
             default => [],
         };
+
+        if (in_array($type, self::LOCALIZED_ELEMENT_TYPES, true)) {
+            $settings['language'] = 'en';
+        }
+
+        return $settings;
     }
 
     /**
@@ -477,7 +505,7 @@ new #[Title('Content editor')] class extends Component
      */
     private function elementRules(): array
     {
-        return [
+        $rules = [
             'elements' => ['array', 'max:100'],
             'elements.*' => ['array'],
             'elements.*.name' => ['required', 'string', 'max:150'],
@@ -506,6 +534,7 @@ new #[Title('Content editor')] class extends Component
             'elements.*.settings.text' => ['nullable', 'string', 'max:4000'],
             'elements.*.settings.format' => ['nullable', 'string', Rule::in(['weekday', 'date', 'time', 'datetime', 'ean13', 'code128'])],
             'elements.*.settings.prefix' => ['nullable', 'string', 'max:100'],
+            'elements.*.settings.suffix' => ['nullable', 'string', 'max:100'],
             'elements.*.settings.source' => ['nullable', 'string', 'max:150'],
             'elements.*.settings.items' => ['nullable', 'integer', 'min:1', 'max:20'],
             'elements.*.settings.location' => ['nullable', 'string', 'max:150'],
@@ -522,6 +551,26 @@ new #[Title('Content editor')] class extends Component
             'elements.*.settings.chart_type' => ['nullable', 'string', Rule::in(['bar', 'line', 'pie'])],
             'elements.*.settings.data' => ['nullable', 'string', 'max:2000'],
         ];
+
+        foreach ($this->elements as $index => $element) {
+            if ($this->contentLanguage === 'individual' && in_array($element['type'] ?? null, self::LOCALIZED_ELEMENT_TYPES, true)) {
+                $rules["elements.$index.settings.language"] = ['required', 'string', Rule::in(['en', 'de'])];
+            }
+
+            if (($element['type'] ?? null) !== 'datetime') {
+                continue;
+            }
+
+            $settings = is_array($element['settings'] ?? null) ? $element['settings'] : [];
+            $value = $settings['date_time_value'] ?? null;
+            $rules["elements.$index.settings.date_time_value"] = ['required', 'string', Rule::in(array_keys(DateTimeFormats::VALUES))];
+            $rules["elements.$index.settings.date_time_format"] = ['required', 'string', 'max:100'];
+            if (is_string($value) && isset(DateTimeFormats::FORMATS[$value]) && $value !== 'custom') {
+                $rules["elements.$index.settings.date_time_format"][] = Rule::in(DateTimeFormats::allowedFormats($value));
+            }
+        }
+
+        return $rules;
     }
 
     private function authorizeEditor(): Content
@@ -537,6 +586,7 @@ new #[Title('Content editor')] class extends Component
         $this->contentId = $content->id;
         $this->loadedVersion = $this->contentVersion($content);
         $this->contentName = $content->name;
+        $this->contentLanguage = $content->language;
         $this->baseWidth = $content->base_width;
         $this->baseHeight = $content->base_height;
         $this->contentRotation = $content->rotation;
@@ -567,6 +617,17 @@ new #[Title('Content editor')] class extends Component
             }
             $storedSettings = is_array($element['settings'] ?? null) ? $this->normalizeElementData($element['settings']) : [];
             $normalized['settings'] = array_merge($this->defaultSettings($type), $storedSettings);
+            if ($type === 'datetime' && ! array_key_exists('date_time_value', $storedSettings)) {
+                $legacyValue = $normalized['settings']['format'] ?? 'date';
+                if (is_string($legacyValue) && isset(DateTimeFormats::FORMATS[$legacyValue])) {
+                    $normalized['settings']['date_time_value'] = $legacyValue;
+                    $normalized['settings']['date_time_format'] = DateTimeFormats::FORMATS[$legacyValue][0];
+                    if (is_string($normalized['settings']['prefix']) && trim($normalized['settings']['prefix']) !== '') {
+                        $normalized['settings']['prefix'] = trim($normalized['settings']['prefix']).' ';
+                    }
+                    unset($normalized['settings']['format']);
+                }
+            }
             $this->elements[] = $normalized;
         }
 
@@ -616,6 +677,7 @@ new #[Title('Content editor')] class extends Component
                     'base_width' => $content->base_width,
                     'base_height' => $content->base_height,
                     'rotation' => $content->rotation,
+                    'language' => $content->language,
                     'layout' => $content->layout,
                 ],
                 JSON_THROW_ON_ERROR,
@@ -775,11 +837,18 @@ new #[Title('Content editor')] class extends Component
                             <flux:checkbox wire:model="elements.{{ $index }}.enabled"
                                 label="{{ __('Enabled') }}" />
                         </div>
+                        @if ($contentLanguage === 'individual' && in_array($element['type'], self::LOCALIZED_ELEMENT_TYPES, true))
+                            <flux:select wire:model="elements.{{ $index }}.settings.language"
+                                label="{{ __('Element language') }}">
+                                <flux:select.option value="en">{{ __('English') }}</flux:select.option>
+                                <flux:select.option value="de">{{ __('German') }}</flux:select.option>
+                            </flux:select>
+                        @endif
                     </div>
 
                     <hr class="my-4 border-zinc-200 dark:border-zinc-700" />
 
-                    @if ($element['type'] === 'text')
+                    @if (in_array($element['type'], ['text', 'datetime'], true))
                         <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
                             <flux:select wire:model="elements.{{ $index }}.style.font_family"
                                 label="{{ __('Font family') }}">
@@ -839,21 +908,24 @@ new #[Title('Content editor')] class extends Component
                                 <flux:select.option value="bottom">{{ __('Bottom') }}</flux:select.option>
                             </flux:select>
                         </div>
-                        <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-                            <flux:input wire:model="elements.{{ $index }}.style.character_spacing"
-                                type="number" step="any" label="{{ __('Character spacing (px)') }}"
-                                min="-20" max="100" />
-                            <flux:input wire:model="elements.{{ $index }}.style.line_spacing" type="number"
-                                label="{{ __('Line spacing (px)') }}" min="0" max="100" />
-                            <flux:input wire:model="elements.{{ $index }}.style.max_lines" type="number"
-                                label="{{ __('Maximum lines') }}" min="1" max="100" />
-                            <div class="self-center">
-                                <flux:checkbox wire:model="elements.{{ $index }}.style.wrap"
-                                    label="{{ __('Wrap text') }}" />
+                        @if ($element['type'] === 'text')
+                            <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                                <flux:input wire:model="elements.{{ $index }}.style.character_spacing"
+                                    type="number" step="any" label="{{ __('Character spacing (px)') }}"
+                                    min="-20" max="100" />
+                                <flux:input wire:model="elements.{{ $index }}.style.line_spacing"
+                                    type="number" label="{{ __('Line spacing (px)') }}" min="0"
+                                    max="100" />
+                                <flux:input wire:model="elements.{{ $index }}.style.max_lines" type="number"
+                                    label="{{ __('Maximum lines') }}" min="1" max="100" />
+                                <div class="self-center">
+                                    <flux:checkbox wire:model="elements.{{ $index }}.style.wrap"
+                                        label="{{ __('Wrap text') }}" />
+                                </div>
                             </div>
-                        </div>
-                        <flux:textarea wire:model="elements.{{ $index }}.settings.text"
-                            label="{{ __('Text') }}" maxlength="4000" />
+                            <flux:textarea wire:model="elements.{{ $index }}.settings.text"
+                                label="{{ __('Text') }}" maxlength="4000" />
+                        @endif
                     @else
                         <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
                             <flux:input wire:model="elements.{{ $index }}.style.font_size" type="number"
@@ -898,17 +970,47 @@ new #[Title('Content editor')] class extends Component
                     @if ($element['type'] !== 'text')
                         <div class="mt-4">
                             @if ($element['type'] === 'datetime')
-                                <div class="grid gap-4 sm:grid-cols-2">
-                                    <flux:select wire:model="elements.{{ $index }}.settings.format"
-                                        label="{{ __('Date/time value') }}">
-                                        <flux:select.option value="weekday">{{ __('Weekday') }}</flux:select.option>
-                                        <flux:select.option value="date">{{ __('Date') }}</flux:select.option>
-                                        <flux:select.option value="time">{{ __('Time') }}</flux:select.option>
-                                        <flux:select.option value="datetime">{{ __('Date and time') }}
-                                        </flux:select.option>
+                                <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                                    <flux:select label="{{ __('Date/time value') }}"
+                                        wire:change="changeDateTimeValue({{ $index }}, $event.target.value)">
+                                        @foreach (DateTimeFormats::VALUES as $value => $label)
+                                            <flux:select.option :value="$value"
+                                                :selected="$element['settings']['date_time_value'] === $value">
+                                                {{ __($label) }}
+                                            </flux:select.option>
+                                        @endforeach
                                     </flux:select>
+                                    @if ($element['settings']['date_time_value'] === 'custom')
+                                        <flux:field>
+                                            <flux:label>{{ __('Format') }}</flux:label>
+                                            <flux:description>
+                                                <flux:link href="https://www.php.net/manual/en/datetime.format.php"
+                                                    target="_blank" rel="noopener noreferrer">
+                                                    {{ __('PHP date format') }}</flux:link>
+                                            </flux:description>
+                                            <flux:input
+                                                wire:model="elements.{{ $index }}.settings.date_time_format"
+                                                wire:key="date-time-format-{{ $index }}-custom"
+                                                maxlength="100" />
+                                            <flux:error
+                                                name="elements.{{ $index }}.settings.date_time_format" />
+                                        </flux:field>
+                                    @else
+                                        @php($formatExample = new DateTimeImmutable('2026-07-14 16:05:09 UTC'))
+                                        <flux:select
+                                            wire:model="elements.{{ $index }}.settings.date_time_format"
+                                            wire:key="date-time-format-{{ $index }}-{{ $element['settings']['date_time_value'] }}"
+                                            label="{{ __('Format (examples)') }}">
+                                            @foreach (DateTimeFormats::selectableFormats($element['settings']['date_time_value'], $element['settings']['date_time_format']) as $format)
+                                                <flux:select.option :value="$format">
+                                                    {{ $formatExample->format($format) }}</flux:select.option>
+                                            @endforeach
+                                        </flux:select>
+                                    @endif
                                     <flux:input wire:model="elements.{{ $index }}.settings.prefix"
-                                        label="{{ __('Literal prefix') }}" maxlength="100" />
+                                        label="{{ __('Prefix') }}" maxlength="100" />
+                                    <flux:input wire:model="elements.{{ $index }}.settings.suffix"
+                                        label="{{ __('Suffix') }}" maxlength="100" />
                                 </div>
                             @elseif ($element['type'] === 'news')
                                 <div class="grid gap-4 sm:grid-cols-2">

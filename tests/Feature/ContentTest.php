@@ -10,8 +10,10 @@ use App\Policies\ContentPolicy;
 use App\Services\Epd2\ContentLayoutRenderer;
 use App\Services\Epd2\PreviewImageStore;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Date;
 use Intervention\Image\Interfaces\ImageManagerInterface;
 use Livewire\Livewire;
+use Symfony\Component\HttpKernel\Exception\HttpException;
 
 test('create-only user can create content but sees no existing content access', function (): void {
     $user = User::factory()->create([
@@ -320,6 +322,488 @@ test('content editor previews and saves the text formatting options', function (
         'wrap' => true,
         'max_lines' => 2,
     ]);
+});
+
+test('date and time elements expose text styling and save custom formatting', function (): void {
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    $content->users()->attach($user);
+
+    Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->call('addElement')
+        ->call('changeElementType', 0, 'datetime')
+        ->assertSeeHtmlInOrder([
+            __('Font family'), __('Bold'), __('Italic'), __('Underlined'),
+            __('Font size'), __('Text color (HEX)'), __('Horizontal alignment'),
+            __('Vertical alignment'), __('Date/time value'), __('Format'), __('Prefix'), __('Suffix'),
+        ])
+        ->assertDontSee(__('Wrap text'))
+        ->call('changeDateTimeValue', 0, 'time')
+        ->assertSet('elements.0.settings.date_time_format', 'H:i')
+        ->assertSee('16:05:09')
+        ->call('changeDateTimeValue', 0, 'custom')
+        ->assertSee(__('PHP date format'))
+        ->set('elements.0.settings.date_time_format', 'D, d.m.Y H:i')
+        ->set('elements.0.settings.prefix', 'Before: ')
+        ->set('elements.0.settings.suffix', ' end')
+        ->set('elements.0.style.font_family', 'tinos')
+        ->set('elements.0.style.bold', true)
+        ->set('elements.0.style.italic', true)
+        ->set('elements.0.style.underline', true)
+        ->set('elements.0.style.font_size', 18)
+        ->set('elements.0.style.color', '#FF0000')
+        ->set('elements.0.style.align', 'right')
+        ->set('elements.0.style.vertical_align', 'bottom')
+        ->call('preview')
+        ->assertHasNoErrors()
+        ->call('save')
+        ->assertHasNoErrors()
+        ->assertNoRedirect();
+
+    $element = $content->refresh()->layout['elements'][0];
+    expect($element['settings'])->toMatchArray([
+        'date_time_value' => 'custom', 'date_time_format' => 'D, d.m.Y H:i',
+        'prefix' => 'Before: ', 'suffix' => ' end',
+    ])->and($element['style'])->toMatchArray([
+        'font_family' => 'tinos', 'bold' => true, 'italic' => true, 'underline' => true,
+        'font_size' => 18, 'color' => '#FF0000', 'align' => 'right', 'vertical_align' => 'bottom',
+    ]);
+});
+
+test('changing date and time rejects malformed element settings', function (): void {
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    $content->users()->attach($user);
+
+    $editor = Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->call('addElement')
+        ->call('changeElementType', 0, 'datetime');
+    $editor->instance()->elements[0]['settings'] = 'invalid';
+
+    expect(fn () => $editor->instance()->changeDateTimeValue(0, 'time'))
+        ->toThrow(HttpException::class, 'Element settings must be an array.');
+});
+
+test('custom date and time format links to PHP documentation', function (): void {
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    $content->users()->attach($user);
+
+    Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->call('addElement')
+        ->call('changeElementType', 0, 'datetime')
+        ->assertDontSee('https://www.php.net/manual/en/datetime.format.php')
+        ->call('changeDateTimeValue', 0, 'custom')
+        ->assertSeeHtmlInOrder([
+            'href="https://www.php.net/manual/en/datetime.format.php"',
+            __('PHP date format'),
+            '</a>',
+        ]);
+});
+
+test('date and time preset formats show examples and save the selected format', function (string $value, string $format, array $examples): void {
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    $content->users()->attach($user);
+
+    $editor = Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->call('addElement')
+        ->call('changeElementType', 0, 'datetime')
+        ->call('changeDateTimeValue', 0, $value)
+        ->assertSee(__('Format (examples)'));
+
+    foreach ($examples as $example) {
+        $editor->assertSeeHtml('>'.$example.'</option>');
+    }
+
+    $editor->set('elements.0.settings.date_time_format', $format)
+        ->call('save')
+        ->assertHasNoErrors();
+
+    expect($content->refresh()->layout['elements'][0]['settings']['date_time_format'])->toBe($format);
+})->with([
+    'weekday' => ['weekday', 'D', ['Tuesday', 'Tue']],
+    'date' => ['date', 'd.m.Y', ['2026-07-14', '14.07.2026', '07/14/2026', '14/07/2026']],
+    'time' => ['time', 'g:i A', ['16:05', '16:05:09', '4:05 PM', '4:05:09 PM']],
+    'date and time' => ['datetime', 'm/d/Y g:i A', ['2026-07-14 16:05', '2026-07-14 16:05:09', '14.07.2026 16:05', '07/14/2026 4:05 PM']],
+]);
+
+test('month name presets can be selected saved and rendered', function (string $category, string $format, string $example, string $language, string $expected): void {
+    config(['app.timezone' => 'UTC']);
+    $this->travelTo(Date::parse('2026-03-02 16:05:09', 'UTC'));
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create([
+        'language' => $language, 'base_width' => 500, 'base_height' => 80, 'layout' => ['elements' => []],
+    ]);
+    $content->users()->attach($user);
+
+    $editor = Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->call('addElement')
+        ->call('changeElementType', 0, 'datetime')
+        ->call('changeDateTimeValue', 0, $category)
+        ->assertSeeHtml('>'.$example.'</option>')
+        ->set('elements.0.settings.date_time_format', $format)
+        ->set('elements.0.width', 500)
+        ->call('preview')
+        ->assertHasNoErrors();
+    $elements = $editor->get('elements');
+    $elements[0]['type'] = 'text';
+    $elements[0]['settings'] = ['text' => $expected];
+    $png = resolve(ContentLayoutRenderer::class)->render($elements, 500, 80, showElementBounds: true);
+
+    expect(resolve(PreviewImageStore::class)->get($content->id, $user->id, $editor->get('renderedPreviewToken')))->toBe($png);
+
+    $editor->call('save')->assertHasNoErrors();
+    expect($content->refresh()->layout['elements'][0]['settings']['date_time_format'])->toBe($format);
+})->with([
+    'Austrian date' => ['date', 'j. F Y', '14. July 2026', 'de', '2. März 2026'],
+    'US date' => ['date', 'F j, Y', 'July 14, 2026', 'en', 'March 2, 2026'],
+    'Austrian date and time' => ['datetime', 'j. F Y H:i', '14. July 2026 16:05', 'de', '2. März 2026 16:05'],
+    'US date and time' => ['datetime', 'F j, Y g:i A', 'July 14, 2026 4:05 PM', 'en', 'March 2, 2026 4:05 PM'],
+    'Austrian long date' => ['date', 'l, j. F Y', 'Tuesday, 14. July 2026', 'de', 'Montag, 2. März 2026'],
+    'US long date' => ['date', 'l, F j, Y', 'Tuesday, July 14, 2026', 'en', 'Monday, March 2, 2026'],
+    'Austrian long date and time' => ['datetime', 'l, j. F Y H:i', 'Tuesday, 14. July 2026 16:05', 'de', 'Montag, 2. März 2026 16:05'],
+    'US long date and time' => ['datetime', 'l, F j, Y g:i A', 'Tuesday, July 14, 2026 4:05 PM', 'en', 'Monday, March 2, 2026 4:05 PM'],
+]);
+
+test('British month name presets remain usable for existing elements but are not offered for new elements', function (string $category, string $format, string $example, string $expected): void {
+    config(['app.timezone' => 'UTC']);
+    $this->travelTo(Date::parse('2026-03-02 16:05:09', 'UTC'));
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create([
+        'base_width' => 500, 'base_height' => 80,
+        'layout' => ['elements' => [[
+            'type' => 'datetime', 'width' => 500,
+            'settings' => ['date_time_value' => $category, 'date_time_format' => $format],
+        ]]],
+    ]);
+    $content->users()->attach($user);
+
+    $editor = Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->assertSeeHtml('>'.$example.'</option>')
+        ->call('preview')
+        ->assertHasNoErrors();
+    $elements = $editor->get('elements');
+    $elements[0]['type'] = 'text';
+    $elements[0]['settings'] = ['text' => $expected];
+    $png = resolve(ContentLayoutRenderer::class)->render($elements, 500, 80, showElementBounds: true);
+
+    expect(resolve(PreviewImageStore::class)->get($content->id, $user->id, $editor->get('renderedPreviewToken')))->toBe($png);
+
+    $editor->call('save')->assertHasNoErrors();
+    expect($content->refresh()->layout['elements'][0]['settings']['date_time_format'])->toBe($format);
+
+    Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->call('changeDateTimeValue', 0, $category)
+        ->assertDontSeeHtml('>'.$example.'</option>');
+})->with([
+    'date' => ['date', 'j F Y', '14 July 2026', '2 March 2026'],
+    'date and time' => ['datetime', 'j F Y H:i', '14 July 2026 16:05', '2 March 2026 16:05'],
+]);
+
+test('date and time elements reject formats outside the selected category', function (): void {
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create();
+    $content->users()->attach($user);
+
+    Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->call('addElement')
+        ->call('changeElementType', 0, 'datetime')
+        ->set('elements.0.settings.date_time_format', 'H:i')
+        ->call('save')
+        ->assertHasErrors(['elements.0.settings.date_time_format']);
+
+    expect($content->refresh()->layout)->toBeNull();
+});
+
+test('date and time elements require a custom format', function (): void {
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create();
+    $content->users()->attach($user);
+
+    Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->call('addElement')
+        ->call('changeElementType', 0, 'datetime')
+        ->call('changeDateTimeValue', 0, 'custom')
+        ->set('elements.0.settings.date_time_format', '')
+        ->call('preview')
+        ->assertHasErrors(['elements.0.settings.date_time_format']);
+});
+
+test('legacy date and time settings remain editable', function (): void {
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['layout' => ['elements' => [[
+        'type' => 'datetime', 'settings' => ['format' => 'time', 'prefix' => 'At'],
+    ]]]]);
+    $content->users()->attach($user);
+
+    Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->assertSet('elements.0.settings.date_time_value', 'time')
+        ->assertSet('elements.0.settings.date_time_format', 'H:i')
+        ->assertSet('elements.0.settings.prefix', 'At ')
+        ->call('save')
+        ->assertHasNoErrors();
+
+    expect($content->refresh()->layout['elements'][0]['settings'])->toMatchArray([
+        'date_time_value' => 'time', 'date_time_format' => 'H:i', 'prefix' => 'At ', 'suffix' => '',
+    ]);
+});
+
+test('date and time rendering matches the formatted text in the application timezone', function (array $settings, string $expected): void {
+    config(['app.timezone' => 'Europe/Vienna']);
+    $this->travelTo(Date::parse('2026-07-14 12:34:56', 'UTC'));
+    $renderer = resolve(ContentLayoutRenderer::class);
+    $element = [
+        'width' => 500, 'height' => 80,
+        'style' => [
+            'font_family' => 'tinos', 'font_size' => 20, 'bold' => true, 'italic' => true,
+            'underline' => true, 'align' => 'right', 'vertical_align' => 'bottom',
+        ],
+    ];
+
+    $actual = $renderer->render([array_merge($element, ['type' => 'datetime', 'settings' => $settings])], 500, 80);
+    $text = $renderer->render([array_merge($element, ['type' => 'text', 'settings' => ['text' => $expected]])], 500, 80);
+
+    expect($actual)->toBe($text);
+})->with([
+    'weekday' => [['date_time_value' => 'weekday', 'date_time_format' => 'D'], 'Tue'],
+    'date' => [['date_time_value' => 'date', 'date_time_format' => 'd.m.Y'], '14.07.2026'],
+    'time' => [['date_time_value' => 'time', 'date_time_format' => 'H:i:s'], '14:34:56'],
+    'date and time' => [['date_time_value' => 'datetime', 'date_time_format' => 'Y-m-d H:i'], '2026-07-14 14:34'],
+    'custom and literals' => [['date_time_value' => 'custom', 'date_time_format' => 'Y \\W W', 'prefix' => 'Week: ', 'suffix' => '!'], 'Week: 2026 W 29!'],
+    'legacy' => [['format' => 'time', 'prefix' => 'At'], 'At 14:34'],
+]);
+
+test('date and time rendering respects content language and PHP format literals', function (string $language, string $format, string $expected): void {
+    config(['app.timezone' => 'UTC']);
+    $this->travelTo(Date::parse('2026-03-02 12:34:56', 'UTC'));
+    $renderer = resolve(ContentLayoutRenderer::class);
+    $element = ['width' => 500, 'height' => 80, 'style' => ['font_size' => 18]];
+
+    $actual = $renderer->render([array_merge($element, [
+        'type' => 'datetime',
+        'settings' => ['date_time_value' => 'custom', 'date_time_format' => $format],
+    ])], 500, 80, language: $language);
+    $text = $renderer->render([array_merge($element, [
+        'type' => 'text', 'settings' => ['text' => $expected],
+    ])], 500, 80);
+
+    expect($actual)->toBe($text);
+})->with([
+    'German names' => ['de', 'l D F M', 'Montag Mo. März Mär'],
+    'English names' => ['en', 'l D F M', 'Monday Mon March Mar'],
+    'German custom literals' => ['de', 'l, j. F Y [\\D] \\F H:i', 'Montag, 2. März 2026 [D] F 12:34'],
+    'Individual defaults to English' => ['individual', 'l F', 'Monday March'],
+]);
+
+test('individual content offers a language choice only for language-dependent elements', function (string $type, bool $hasLanguage): void {
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['language' => 'individual', 'layout' => ['elements' => []]]);
+    $content->users()->attach($user);
+
+    $editor = Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->call('addElement')
+        ->call('changeElementType', 0, $type);
+
+    if ($hasLanguage) {
+        $editor->assertSee('wire:model="elements.0.settings.language"', false)
+            ->assertSet('elements.0.settings.language', 'en')
+            ->set('elements.0.settings.language', 'de')
+            ->call('save')
+            ->assertHasNoErrors();
+
+        expect($content->refresh()->layout['elements'][0]['settings']['language'])->toBe('de');
+    } else {
+        $editor->assertDontSee('wire:model="elements.0.settings.language"', false);
+    }
+})->with([
+    'date and time' => ['datetime', true],
+    'weather' => ['weather', true],
+    'calendar' => ['calendar', true],
+    'news' => ['news', true],
+    'fixed text' => ['text', false],
+    'shape' => ['shape', false],
+    'image' => ['image', false],
+]);
+
+test('fixed content language hides and overrides the saved element choice', function (string $language, string $expected): void {
+    config(['app.timezone' => 'UTC']);
+    $this->travelTo(Date::parse('2026-03-02 12:34:56', 'UTC'));
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create([
+        'language' => $language, 'base_width' => 500, 'base_height' => 80,
+        'layout' => ['elements' => [[
+            'type' => 'datetime', 'width' => 400, 'height' => 60,
+            'settings' => ['date_time_value' => 'weekday', 'date_time_format' => 'l', 'language' => $language === 'de' ? 'en' : 'de'],
+        ]]],
+    ]);
+    $content->users()->attach($user);
+
+    $editor = Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->assertDontSee('wire:model="elements.0.settings.language"', false)
+        ->call('preview')
+        ->assertHasNoErrors();
+    $elements = $editor->get('elements');
+    $elements[0]['type'] = 'text';
+    $elements[0]['settings'] = ['text' => $expected];
+    $png = resolve(ContentLayoutRenderer::class)->render($elements, 500, 80, showElementBounds: true);
+
+    expect(resolve(PreviewImageStore::class)->get($content->id, $user->id, $editor->get('renderedPreviewToken')))->toBe($png);
+})->with([
+    'German content' => ['de', 'Montag'],
+    'English content' => ['en', 'Monday'],
+]);
+
+test('individual content saves and renders different languages per date element', function (): void {
+    config(['app.timezone' => 'UTC']);
+    $this->travelTo(Date::parse('2026-03-02 12:34:56', 'UTC'));
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create([
+        'language' => 'individual', 'base_width' => 500, 'base_height' => 120, 'layout' => ['elements' => []],
+    ]);
+    $content->users()->attach($user);
+
+    $editor = Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->call('addElement')
+        ->call('changeElementType', 0, 'datetime')
+        ->call('changeDateTimeValue', 0, 'weekday')
+        ->set('elements.0.settings.language', 'de')
+        ->call('addElement')
+        ->call('changeElementType', 1, 'datetime')
+        ->call('changeDateTimeValue', 1, 'weekday')
+        ->set('elements.1.y', 60)
+        ->call('preview')
+        ->assertHasNoErrors();
+    $elements = $editor->get('elements');
+    $elements[0]['type'] = 'text';
+    $elements[0]['settings'] = ['text' => 'Montag'];
+    $elements[1]['type'] = 'text';
+    $elements[1]['settings'] = ['text' => 'Monday'];
+    $renderer = resolve(ContentLayoutRenderer::class);
+    $images = resolve(PreviewImageStore::class);
+
+    expect($images->get($content->id, $user->id, $editor->get('renderedPreviewToken')))
+        ->toBe($renderer->render($elements, 500, 120, showElementBounds: true));
+
+    $editor->call('openFinalView')->assertHasNoErrors();
+    $expectedFinal = $renderer->render($elements, 500, 120);
+    expect($images->get($content->id, $user->id, $editor->get('renderedPreviewToken')))->toBe($expectedFinal);
+
+    $draftView = Livewire::actingAs($user)->test('pages::contents.preview', ['content' => $content])->assertOk();
+    expect($images->get($content->id, $user->id, $draftView->get('imageToken')))->toBe($expectedFinal);
+
+    $editor->call('save')->assertHasNoErrors();
+    expect($content->refresh()->layout['elements'][0]['settings']['language'])->toBe('de')
+        ->and($content->layout['elements'][1]['settings']['language'])->toBe('en');
+
+    $finalView = Livewire::actingAs($user)->test('pages::contents.preview', ['content' => $content])->assertOk();
+    expect($images->get($content->id, $user->id, $finalView->get('imageToken')))
+        ->toBe($expectedFinal);
+
+    $content->update(['language' => 'de']);
+    Livewire::actingAs($user)->test('pages::contents.editor', ['content' => $content])
+        ->assertDontSee('wire:model="elements.0.settings.language"', false)
+        ->call('save')->assertHasNoErrors();
+    $content->update(['language' => 'individual']);
+    Livewire::actingAs($user)->test('pages::contents.editor', ['content' => $content])
+        ->assertSet('elements.0.settings.language', 'de')
+        ->assertSet('elements.1.settings.language', 'en');
+});
+
+test('individual content rejects invalid element languages', function (): void {
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['language' => 'individual']);
+    $content->users()->attach($user);
+
+    Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->call('addElement')
+        ->call('changeElementType', 0, 'datetime')
+        ->set('elements.0.settings.language', 'fr')
+        ->call('preview')
+        ->assertHasErrors(['elements.0.settings.language'])
+        ->call('save')
+        ->assertHasErrors(['elements.0.settings.language']);
+
+    expect($content->refresh()->layout)->toBeNull();
+});
+
+test('renderer rejects invalid individual element languages', function (): void {
+    $renderer = resolve(ContentLayoutRenderer::class);
+    $element = [
+        'type' => 'datetime',
+        'settings' => ['date_time_value' => 'weekday', 'date_time_format' => 'l', 'language' => 'individual'],
+    ];
+
+    expect(fn () => $renderer->render([$element], 500, 80, language: 'individual'))
+        ->toThrow(RuntimeException::class, 'Invalid element language in content layout.');
+});
+
+test('editor detects content language changes before saving', function (): void {
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['language' => 'individual']);
+    $content->users()->attach($user);
+    $editor = Livewire::actingAs($user)->test('pages::contents.editor', ['content' => $content])->call('addElement');
+    $content->update(['language' => 'de']);
+
+    $editor->call('preview')->assertHasNoErrors()
+        ->assertSet('contentLanguage', 'de')
+        ->call('save')->assertHasErrors(['conflict']);
+
+    expect($content->refresh()->layout)->toBeNull();
+});
+
+test('editor and final previews render the content language', function (): void {
+    config(['app.timezone' => 'UTC']);
+    $this->travelTo(Date::parse('2026-03-02 12:34:56', 'UTC'));
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create([
+        'language' => 'de', 'base_width' => 500, 'base_height' => 80,
+        'layout' => ['elements' => [[
+            'type' => 'datetime', 'width' => 400, 'height' => 60,
+            'settings' => ['date_time_value' => 'weekday', 'date_time_format' => 'l'],
+        ]]],
+    ]);
+    $content->users()->attach($user);
+
+    $editor = Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->assertSeeHtml('>Tuesday</option>')
+        ->assertSeeHtml('>Tue</option>')
+        ->assertDontSee('Dienstag')
+        ->call('preview')
+        ->assertHasNoErrors();
+    $elements = $editor->get('elements');
+    $elements[0]['type'] = 'text';
+    $elements[0]['settings'] = ['text' => 'Montag'];
+    $renderer = resolve(ContentLayoutRenderer::class);
+    $images = resolve(PreviewImageStore::class);
+    $expectedPreview = $renderer->render($elements, 500, 80, showElementBounds: true);
+    $expectedFinal = $renderer->render($elements, 500, 80);
+
+    expect($images->get($content->id, $user->id, $editor->get('renderedPreviewToken')))->toBe($expectedPreview);
+
+    $editor->call('openFinalView')->assertHasNoErrors();
+    expect($images->get($content->id, $user->id, $editor->get('renderedPreviewToken')))->toBe($expectedFinal);
+
+    $finalView = Livewire::actingAs($user)->test('pages::contents.preview', ['content' => $content])->assertOk();
+    expect($images->get($content->id, $user->id, $finalView->get('imageToken')))->toBe($expectedFinal);
+
+    $savedView = Livewire::actingAs($user)->test('pages::contents.preview', ['content' => $content])->assertOk();
+    expect($images->get($content->id, $user->id, $savedView->get('imageToken')))->toBe($expectedFinal);
 });
 
 test('content previews draw the underline below text glyphs when enabled', function (): void {

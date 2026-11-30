@@ -113,6 +113,15 @@ Content previews and the example display API use the project-owned
 Image and its GD driver. GD with FreeType support is required for the current
 implementation; rendering backends can be replaced behind these contracts.
 
+Date/time elements render the current time in the application timezone. Choose
+from preset weekday, date, time, or combined format examples, or enter a custom
+[PHP date format](https://www.php.net/manual/en/datetime.format.php). Add
+prefixes and suffixes directly, including any separating spaces. The weekday
+and month name tokens (`l`, `D`, `F`, `M`) follow the content language
+(English or German). With content language set to Individual, the editor
+offers an English/German choice for each language-dependent element. Weather,
+calendar, and news elements currently render placeholders.
+
 ## Scheduled Tasks
 
 To run the scheduler locally:

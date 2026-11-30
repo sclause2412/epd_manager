@@ -85,7 +85,7 @@ new #[Title('Final view')] class extends Component
 
         $userId = Auth::id();
         abort_unless(is_string($userId), 403);
-        $png = $renderer->render($this->elements, $this->baseWidth, $this->baseHeight, $this->contentRotation);
+        $png = $renderer->render($this->elements, $this->baseWidth, $this->baseHeight, $this->contentRotation, language: $content->language);
         $this->imageToken = $previewImages->put($content->id, $userId, $png);
     }
 

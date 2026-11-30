@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Services\Epd2;
 
 use App\Support\ContentDimensionValidator;
+use Carbon\CarbonImmutable;
 use RuntimeException;
 
 final class ContentLayoutRenderer
@@ -32,12 +33,14 @@ final class ContentLayoutRenderer
         int $height,
         int $rotation = 0,
         bool $showElementBounds = false,
+        string $language = 'en',
     ): string {
         ContentDimensionValidator::validateBaseDimensions($width, $height);
         throw_unless(in_array($rotation, [0, 90, 180, 270], true), RuntimeException::class, 'Invalid content rotation.');
 
         $canvas = $this->painter->canvas($width, $height, false);
 
+        $renderedAt = now(config()->string('app.timezone'))->toImmutable();
         foreach ($elements as $element) {
             throw_unless(is_array($element), RuntimeException::class, 'Content layout elements must contain objects.');
 
@@ -45,7 +48,7 @@ final class ContentLayoutRenderer
                 continue;
             }
 
-            $this->renderElement($canvas, $element);
+            $this->renderElement($canvas, $element, $renderedAt, $language);
         }
 
         if ($showElementBounds) {
@@ -113,7 +116,7 @@ final class ContentLayoutRenderer
     /**
      * @param  array<array-key, mixed>  $element
      */
-    private function renderElement(RasterImage $canvas, array $element): void
+    private function renderElement(RasterImage $canvas, array $element, CarbonImmutable $renderedAt, string $language): void
     {
         $elementWidth = $this->boundedInteger($element['width'] ?? 160, 1, 4000, 'element width');
         $elementHeight = $this->boundedInteger($element['height'] ?? 48, 1, 4000, 'element height');
@@ -125,7 +128,7 @@ final class ContentLayoutRenderer
         if ($type === 'shape') {
             $this->drawShape($layer, $settings);
         } else {
-            $this->drawText($layer, $this->elementText($type, $settings), $style);
+            $this->drawText($layer, $this->elementText($type, $settings, $renderedAt, $language), $style);
         }
         $this->compositeElement(
             $canvas,
@@ -350,11 +353,11 @@ final class ContentLayoutRenderer
     /**
      * @param  array<array-key, mixed>  $settings
      */
-    private function elementText(string $type, array $settings): string
+    private function elementText(string $type, array $settings, CarbonImmutable $renderedAt, string $language): string
     {
         return match ($type) {
             'text' => $this->stringValue($settings['text'] ?? '', 'text content'),
-            'datetime' => trim($this->stringValue($settings['prefix'] ?? '', 'date prefix').' '.$this->stringValue($settings['format'] ?? 'date', 'date format')),
+            'datetime' => $this->dateTimeText($settings, $renderedAt, $this->elementLanguage($settings, $language)),
             'news' => $this->stringValue($settings['source'] ?? 'News', 'news source'),
             'weather' => $this->stringValue($settings['location'] ?? 'Weather', 'weather location'),
             'calendar' => $this->stringValue($settings['source'] ?? 'Calendar', 'calendar source'),
@@ -364,6 +367,41 @@ final class ContentLayoutRenderer
             'chart' => $this->stringValue($settings['chart_type'] ?? 'Chart', 'chart type'),
             default => ucfirst($type),
         };
+    }
+
+    /**
+     * @param  array<array-key, mixed>  $settings
+     */
+    private function elementLanguage(array $settings, string $contentLanguage): string
+    {
+        if ($contentLanguage !== 'individual') {
+            return $contentLanguage;
+        }
+
+        $language = $this->stringValue($settings['language'] ?? 'en', 'element language');
+        throw_unless(in_array($language, ['en', 'de'], true), RuntimeException::class, 'Invalid element language in content layout.');
+
+        return $language;
+    }
+
+    /**
+     * @param  array<array-key, mixed>  $settings
+     */
+    private function dateTimeText(array $settings, CarbonImmutable $renderedAt, string $language): string
+    {
+        $value = $this->stringValue($settings['date_time_value'] ?? $settings['format'] ?? 'date', 'date/time value');
+        throw_unless(array_key_exists($value, DateTimeFormats::FORMATS), RuntimeException::class, 'Invalid date/time value in content layout.');
+        $format = $this->stringValue($settings['date_time_format'] ?? DateTimeFormats::FORMATS[$value][0], 'date/time format');
+        throw_unless($format !== '' && ($value === 'custom' || in_array($format, DateTimeFormats::allowedFormats($value), true)), RuntimeException::class, 'Invalid date/time format in content layout.');
+
+        $prefix = $this->stringValue($settings['prefix'] ?? '', 'date prefix');
+        if (! isset($settings['date_time_value']) && trim($prefix) !== '') {
+            $prefix = trim($prefix).' ';
+        }
+
+        return $prefix
+            .DateTimeFormats::format($renderedAt, $format, $language)
+            .$this->stringValue($settings['suffix'] ?? '', 'date suffix');
     }
 
     /**
