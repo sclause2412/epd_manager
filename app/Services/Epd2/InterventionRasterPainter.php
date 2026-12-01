@@ -40,6 +40,23 @@ final class InterventionRasterPainter implements RasterPainter
         return new InterventionRasterImage($image);
     }
 
+    public function icon(string $character, int $size, string $color): RasterImage
+    {
+        throw_if($size < 1 || $size > 512, RuntimeException::class, 'Invalid Lucide icon size.');
+        $image = imagecreatetruecolor($size, $size);
+        throw_unless($image !== false, RuntimeException::class, 'Could not create the Lucide icon image.');
+        imagealphablending($image, false);
+        imagesavealpha($image, true);
+        imagefill($image, 0, 0, 0x7F000000);
+        imagealphablending($image, true);
+        $paint = (int) hexdec(substr(LogicalColors::toHex($color), 1));
+        // FreeType sizes are in points at 96 DPI, while icon sizes are in pixels.
+        $result = imagettftext($image, $size * 0.75, 0, 0, $size, $paint, LucideFont::path(), $character);
+        throw_if($result === false, RuntimeException::class, 'Could not render the Lucide icon font.');
+
+        return new InterventionRasterImage($this->images->decode($image));
+    }
+
     public function line(RasterImage $image, int $x1, int $y1, int $x2, int $y2, string $color, int $width = 1): void
     {
         $canvas = $this->image($image);

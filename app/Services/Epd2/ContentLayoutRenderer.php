@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Services\Epd2;
 
 use App\Support\ContentDimensionValidator;
+use App\Support\LogicalColors;
 use Carbon\CarbonImmutable;
 use RuntimeException;
 
@@ -127,6 +128,8 @@ final class ContentLayoutRenderer
 
         if ($type === 'shape') {
             $this->drawShape($layer, $settings);
+        } elseif ($type === 'icon') {
+            $this->drawIcon($layer, $settings, $style);
         } else {
             $this->drawText($layer, $this->elementText($type, $settings, $renderedAt, $language), $style);
         }
@@ -140,6 +143,32 @@ final class ContentLayoutRenderer
             is_string($element['anchor'] ?? null) ? $element['anchor'] : 'top-left',
             $this->boundedNumber($element['rotation'] ?? 0, -3600, 3600, 'element rotation'),
         );
+    }
+
+    /**
+     * @param  array<array-key, mixed>  $settings
+     * @param  array<array-key, mixed>  $style
+     */
+    private function drawIcon(RasterImage $layer, array $settings, array $style): void
+    {
+        $name = $this->stringValue($settings['icon'] ?? 'house', 'icon name');
+        if ($name === 'home') {
+            $name = 'house';
+        }
+        $size = $this->boundedInteger($style['font_size'] ?? 24, 1, 512, 'icon size');
+        $color = LogicalColors::toHex($this->stringValue($style['color'] ?? '#000000', 'icon color'));
+        $icon = $this->painter->icon(LucideFont::character($name), $size, $color);
+        $x = match ($style['align'] ?? 'left') {
+            'center' => (int) round(($layer->width() - $size) / 2),
+            'right' => $layer->width() - $size,
+            default => 0,
+        };
+        $y = match ($style['vertical_align'] ?? 'top') {
+            'middle' => (int) round(($layer->height() - $size) / 2),
+            'bottom' => $layer->height() - $size,
+            default => 0,
+        };
+        $layer->insert($icon, $x, $y);
     }
 
     /**
@@ -362,7 +391,6 @@ final class ContentLayoutRenderer
             'weather' => $this->stringValue($settings['location'] ?? 'Weather', 'weather location'),
             'calendar' => $this->stringValue($settings['source'] ?? 'Calendar', 'calendar source'),
             'image' => 'Image',
-            'icon' => $this->stringValue($settings['icon'] ?? 'Icon', 'icon name'),
             'qr', 'barcode' => $this->stringValue($settings['value'] ?? '', 'code value'),
             'chart' => $this->stringValue($settings['chart_type'] ?? 'Chart', 'chart type'),
             default => ucfirst($type),

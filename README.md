@@ -113,6 +113,14 @@ Content previews and the example display API use the project-owned
 Image and its GD driver. GD with FreeType support is required for the current
 implementation; rendering backends can be replaced behind these contracts.
 
+Lucide icon elements use the font and catalog from the `lucide-static` npm
+package and render offline with FreeType antialiasing. Choose an icon name from
+[Lucide](https://lucide.dev/icons/), a size in pixels, color, and alignment
+within the element bounds. Locally, the files are read directly from the installed
+package. `npm run build` copies the matching font, catalog, and license to
+`resources/fonts/lucide-generated/`. Deploy this generated directory with the
+application; Node.js and `node_modules` are not needed at runtime.
+
 Date/time elements render the current time in the application timezone. Choose
 from preset weekday, date, time, or combined format examples, or enter a custom
 [PHP date format](https://www.php.net/manual/en/datetime.format.php). Add

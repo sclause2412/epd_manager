@@ -10,6 +10,8 @@ interface RasterPainter
 
     public function readPng(string $path): RasterImage;
 
+    public function icon(string $character, int $size, string $color): RasterImage;
+
     public function line(RasterImage $image, int $x1, int $y1, int $x2, int $y2, string $color, int $width = 1): void;
 
     /**

@@ -4,6 +4,7 @@ use App\Models\Content;
 use App\Models\User;
 use App\Services\Epd2\ContentLayoutRenderer;
 use App\Services\Epd2\DateTimeFormats;
+use App\Services\Epd2\LucideFont;
 use App\Services\Epd2\ManagedFontCatalog;
 use App\Services\Epd2\PreviewImageStore;
 use App\Support\LogicalColors;
@@ -25,7 +26,7 @@ new #[Title('Content editor')] class extends Component
         'calendar' => 'Calendar (not ready)',
         'image' => 'Image (not ready)',
         'shape' => 'Shape (not ready)',
-        'icon' => 'Lucide icon (not ready)',
+        'icon' => 'Lucide icon',
         'qr' => 'QR code (not ready)',
         'barcode' => 'Barcode (not ready)',
         'chart' => 'Chart (not ready)',
@@ -486,7 +487,7 @@ new #[Title('Content editor')] class extends Component
             'calendar' => ['source' => '', 'days' => 7],
             'image' => ['asset' => '', 'mode' => 'contain'],
             'shape' => ['shape' => 'rectangle', 'fill_color' => '#000000', 'stroke_color' => '#000000', 'stroke_width' => 1],
-            'icon' => ['icon' => 'home'],
+            'icon' => ['icon' => 'house'],
             'qr' => ['value' => ''],
             'barcode' => ['value' => '', 'format' => 'code128'],
             'chart' => ['chart_type' => 'bar', 'data' => '1,2,3'],
@@ -557,6 +558,10 @@ new #[Title('Content editor')] class extends Component
                 $rules["elements.$index.settings.language"] = ['required', 'string', Rule::in(['en', 'de'])];
             }
 
+            if (($element['type'] ?? null) === 'icon') {
+                $rules["elements.$index.settings.icon"] = ['required', 'string', 'max:100', Rule::in(LucideFont::names())];
+            }
+
             if (($element['type'] ?? null) !== 'datetime') {
                 continue;
             }
@@ -617,6 +622,9 @@ new #[Title('Content editor')] class extends Component
             }
             $storedSettings = is_array($element['settings'] ?? null) ? $this->normalizeElementData($element['settings']) : [];
             $normalized['settings'] = array_merge($this->defaultSettings($type), $storedSettings);
+            if ($type === 'icon' && $normalized['settings']['icon'] === 'home') {
+                $normalized['settings']['icon'] = 'house';
+            }
             if ($type === 'datetime' && ! array_key_exists('date_time_value', $storedSettings)) {
                 $legacyValue = $normalized['settings']['format'] ?? 'date';
                 if (is_string($legacyValue) && isset(DateTimeFormats::FORMATS[$legacyValue])) {
@@ -848,33 +856,36 @@ new #[Title('Content editor')] class extends Component
 
                     <hr class="my-4 border-zinc-200 dark:border-zinc-700" />
 
-                    @if (in_array($element['type'], ['text', 'datetime'], true))
-                        <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-                            <flux:select wire:model="elements.{{ $index }}.style.font_family"
-                                label="{{ __('Font family') }}">
-                                @foreach ($this->fontFamilies() as $family => $label)
-                                    <flux:select.option :value="$family">{{ __($label) }}</flux:select.option>
-                                @endforeach
-                            </flux:select>
-                            <div class="self-center">
-                                <flux:checkbox wire:model="elements.{{ $index }}.style.bold"
-                                    label="{{ __('Bold') }}" />
+                    @if (in_array($element['type'], ['text', 'datetime', 'icon'], true))
+                        @if ($element['type'] !== 'icon')
+                            <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                                <flux:select wire:model="elements.{{ $index }}.style.font_family"
+                                    label="{{ __('Font family') }}">
+                                    @foreach ($this->fontFamilies() as $family => $label)
+                                        <flux:select.option :value="$family">{{ __($label) }}
+                                        </flux:select.option>
+                                    @endforeach
+                                </flux:select>
+                                <div class="self-center">
+                                    <flux:checkbox wire:model="elements.{{ $index }}.style.bold"
+                                        label="{{ __('Bold') }}" />
+                                </div>
+                                <div class="self-center">
+                                    <flux:checkbox wire:model="elements.{{ $index }}.style.italic"
+                                        label="{{ __('Italic') }}" />
+                                </div>
+                                <div class="self-center">
+                                    <flux:checkbox wire:model="elements.{{ $index }}.style.underline"
+                                        label="{{ __('Underlined') }}" />
+                                </div>
                             </div>
-                            <div class="self-center">
-                                <flux:checkbox wire:model="elements.{{ $index }}.style.italic"
-                                    label="{{ __('Italic') }}" />
-                            </div>
-                            <div class="self-center">
-                                <flux:checkbox wire:model="elements.{{ $index }}.style.underline"
-                                    label="{{ __('Underlined') }}" />
-                            </div>
-                        </div>
+                        @endif
                         <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
 
                             <flux:input wire:model="elements.{{ $index }}.style.font_size" type="number"
-                                label="{{ __('Font size') }}" min="1" max="512" />
+                                label="{{ __('Size') }}" min="1" max="512" />
                             <flux:field>
-                                <flux:label>{{ __('Text color (HEX)') }}</flux:label>
+                                <flux:label>{{ __('Color (HEX)') }}</flux:label>
                                 <flux:input.group>
                                     <flux:input wire:model="elements.{{ $index }}.style.color"
                                         placeholder="#000000" />
@@ -929,9 +940,9 @@ new #[Title('Content editor')] class extends Component
                     @else
                         <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
                             <flux:input wire:model="elements.{{ $index }}.style.font_size" type="number"
-                                label="{{ __('Font size') }}" min="1" max="512" />
+                                label="{{ __('Size') }}" min="1" max="512" />
                             <flux:field>
-                                <flux:label>{{ __('Text color (HEX)') }}</flux:label>
+                                <flux:label>{{ __('Color (HEX)') }}</flux:label>
                                 <flux:input.group>
                                     <flux:input wire:model="elements.{{ $index }}.style.color"
                                         placeholder="#000000" />
@@ -1071,8 +1082,17 @@ new #[Title('Content editor')] class extends Component
                                         max="100" />
                                 </div>
                             @elseif ($element['type'] === 'icon')
-                                <flux:input wire:model="elements.{{ $index }}.settings.icon"
-                                    label="{{ __('Lucide icon name') }}" maxlength="100" />
+                                <flux:field>
+                                    <flux:label>{{ __('Lucide icon name') }}</flux:label>
+                                    <flux:description>
+                                        <flux:link href="https://lucide.dev/icons/" target="_blank"
+                                            rel="noopener noreferrer">
+                                            {{ __('Browse Lucide icons') }}</flux:link>
+                                    </flux:description>
+                                    <flux:input wire:model="elements.{{ $index }}.settings.icon"
+                                        maxlength="100" />
+                                    <flux:error name="elements.{{ $index }}.settings.icon" />
+                                </flux:field>
                             @elseif (in_array($element['type'], ['qr', 'barcode'], true))
                                 <div class="grid gap-4 sm:grid-cols-2">
                                     <flux:input wire:model="elements.{{ $index }}.settings.value"

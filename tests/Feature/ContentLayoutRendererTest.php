@@ -4,8 +4,11 @@ declare(strict_types=1);
 
 use App\Services\Epd2\ContentLayoutRenderer;
 use App\Services\Epd2\InterventionRasterPainter;
+use App\Services\Epd2\LucideFont;
 use App\Services\Epd2\RasterImage;
 use App\Services\Epd2\RasterPainter;
+use Illuminate\Support\Facades\File;
+use Illuminate\Support\Str;
 use Intervention\Image\Interfaces\ImageManagerInterface;
 
 test('GD previews preserve the reference pixels for rotated elements', function (string $shape, string $expectedHash): void {
@@ -64,6 +67,11 @@ test('content previews use the bound raster painter', function (): void {
         public function readPng(string $path): RasterImage
         {
             return $this->delegate->readPng($path);
+        }
+
+        public function icon(string $character, int $size, string $color): RasterImage
+        {
+            return $this->delegate->icon($character, $size, $color);
         }
 
         public function line(RasterImage $image, int $x1, int $y1, int $x2, int $y2, string $color, int $width = 1): void
@@ -146,3 +154,178 @@ test('content previews render wrapped and domain-specific text elements', functi
 
     expect($png)->toStartWith("\x89PNG\r\n\x1a\n");
 });
+
+test('Lucide icons render at the requested size color and alignment', function (): void {
+    $renderer = resolve(ContentLayoutRenderer::class);
+    $images = resolve(ImageManagerInterface::class);
+    $element = [
+        'type' => 'icon',
+        'width' => 64,
+        'height' => 64,
+        'settings' => ['icon' => 'minus'],
+        'style' => ['font_size' => 24, 'color' => '#FF0000', 'align' => 'left', 'vertical_align' => 'top'],
+    ];
+
+    $topLeft = $images->decodeBinary($renderer->render([$element], 64, 64));
+    $element['style']['align'] = 'right';
+    $element['style']['vertical_align'] = 'bottom';
+    $bottomRight = $images->decodeBinary($renderer->render([$element], 64, 64));
+
+    $redPixels = 0;
+    for ($y = 0; $y < 64; $y++) {
+        for ($x = 0; $x < 64; $x++) {
+            $color = $topLeft->colorAt($x, $y)->toHex();
+            if ($color !== 'ffffff') {
+                expect($color)->toStartWith('ff');
+                expect($x)->toBeLessThan(24);
+                expect($y)->toBeLessThan(24);
+                expect($bottomRight->colorAt($x + 40, $y + 40)->toHex())->toBe($color);
+                $redPixels++;
+            }
+        }
+    }
+
+    expect($redPixels)->toBeGreaterThan(0);
+    expect($bottomRight->colorAt(12, 12)->toHex())->toBe('ffffff');
+});
+
+test('Lucide icons are clipped to element bounds and reject unknown names', function (): void {
+    $renderer = resolve(ContentLayoutRenderer::class);
+    $element = [
+        'type' => 'icon',
+        'width' => 12,
+        'height' => 12,
+        'x' => 10,
+        'y' => 10,
+        'settings' => ['icon' => 'plus'],
+        'style' => ['font_size' => 24, 'align' => 'center', 'vertical_align' => 'middle'],
+    ];
+
+    $image = resolve(ImageManagerInterface::class)->decodeBinary($renderer->render([$element], 32, 32));
+    expect($image->colorAt(16, 16)->toHex())->toBe('000000');
+    for ($y = 0; $y < 32; $y++) {
+        for ($x = 0; $x < 32; $x++) {
+            if ($x < 10 || $x >= 22 || $y < 10 || $y >= 22) {
+                expect($image->colorAt($x, $y)->toHex())->toBe('ffffff');
+            }
+        }
+    }
+
+    $element['settings']['icon'] = '../invalid';
+    expect(fn () => $renderer->render([$element], 32, 32))
+        ->toThrow(RuntimeException::class, 'Unknown Lucide icon');
+});
+
+test('Lucide icon size and middle alignment control its visible extent', function (): void {
+    $image = resolve(ImageManagerInterface::class)->decodeBinary(resolve(ContentLayoutRenderer::class)->render([[
+        'type' => 'icon',
+        'width' => 64,
+        'height' => 64,
+        'settings' => ['icon' => 'plus'],
+        'style' => ['font_size' => 48, 'align' => 'center', 'vertical_align' => 'middle'],
+    ]], 64, 64));
+
+    expect($image->colorAt(32, 18)->toHex())->toBe('000000')
+        ->and($image->colorAt(18, 32)->toHex())->toBe('000000')
+        ->and($image->colorAt(32, 8)->toHex())->toBe('ffffff');
+});
+
+test('Lucide curved strokes have smooth edges that blend with underlying elements', function (): void {
+    $image = resolve(ImageManagerInterface::class)->decodeBinary(resolve(ContentLayoutRenderer::class)->render([
+        [
+            'type' => 'shape',
+            'width' => 96,
+            'height' => 96,
+            'settings' => ['fill_color' => '#0000FF', 'stroke_color' => '#0000FF'],
+        ],
+        [
+            'type' => 'icon',
+            'width' => 96,
+            'height' => 96,
+            'settings' => ['icon' => 'circle'],
+            'style' => ['font_size' => 96, 'color' => '#FF0000'],
+        ],
+    ], 96, 96));
+
+    $edgePixels = 0;
+    for ($y = 0; $y < 96; $y++) {
+        for ($x = 0; $x < 96; $x++) {
+            $rgb = $image->colorAt($x, $y)->toHex();
+            $red = hexdec(substr($rgb, 0, 2));
+            $green = hexdec(substr($rgb, 2, 2));
+            $blue = hexdec(substr($rgb, 4, 2));
+            if ($red > 0 && $red < 255 && $blue > 0 && $blue < 255) {
+                expect($green)->toBe(0);
+                $edgePixels++;
+            }
+        }
+    }
+
+    expect($edgePixels)->toBeGreaterThan(100);
+    expect($image->colorAt(48, 48)->toHex())->toBe('0000ff');
+    expect($image->colorAt(48, 6)->toHex())->toBe('ff0000');
+});
+
+test('Lucide icons render from built assets when node modules are not deployed', function (): void {
+    $basePath = base_path();
+    $temporaryBase = sys_get_temp_dir().'/lucide-'.Str::uuid();
+    $fontDirectory = $temporaryBase.'/resources/fonts/lucide-generated';
+    File::ensureDirectoryExists($fontDirectory);
+    File::copy($basePath.'/node_modules/lucide-static/font/lucide.ttf', $fontDirectory.'/lucide.ttf');
+    File::copy($basePath.'/node_modules/lucide-static/font/codepoints.json', $fontDirectory.'/codepoints.json');
+
+    try {
+        expect(LucideFont::path())->toBe($basePath.'/node_modules/lucide-static/font/lucide.ttf');
+        app()->setBasePath($temporaryBase);
+
+        $png = resolve(ContentLayoutRenderer::class)->render([[
+            'type' => 'icon',
+            'width' => 24,
+            'height' => 24,
+            'settings' => ['icon' => 'sun'],
+        ]], 24, 24);
+
+        expect(LucideFont::path())->toBe($fontDirectory.'/lucide.ttf');
+        expect(resolve(ImageManagerInterface::class)->decodeBinary($png)->colorAt(12, 8)->toHex())->not->toBe('ffffff');
+    } finally {
+        app()->setBasePath($basePath);
+        File::deleteDirectory($temporaryBase);
+    }
+});
+
+test('legacy home icons render as house icons', function (): void {
+    $renderer = resolve(ContentLayoutRenderer::class);
+    $home = ['type' => 'icon', 'settings' => ['icon' => 'home']];
+    $house = ['type' => 'icon', 'settings' => ['icon' => 'house']];
+
+    expect($renderer->render([$home], 100, 50))->toBe($renderer->render([$house], 100, 50));
+});
+
+test('Lucide icons render at small sizes and with curved paths', function (string $name, int $size): void {
+    $png = resolve(ContentLayoutRenderer::class)->render([[
+        'type' => 'icon',
+        'width' => 64,
+        'height' => 64,
+        'settings' => ['icon' => $name],
+        'style' => ['font_size' => $size],
+    ]], 64, 64);
+
+    expect($png)->toStartWith("\x89PNG\r\n\x1a\n");
+    if ($size >= 24) {
+        $image = resolve(ImageManagerInterface::class)->decodeBinary($png);
+        $painted = 0;
+        for ($y = 0; $y < $size; $y++) {
+            for ($x = 0; $x < $size; $x++) {
+                if ($image->colorAt($x, $y)->toHex() !== 'ffffff') {
+                    $painted++;
+                }
+            }
+        }
+        expect($painted)->toBeGreaterThan(0);
+    }
+})->with([
+    ['sun', 1],
+    ['sun', 2],
+    ['heart', 48],
+    ['loader-circle', 24],
+]);

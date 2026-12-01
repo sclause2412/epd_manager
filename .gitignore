@@ -1,5 +1,6 @@
 /.phpunit.cache
 /node_modules
+/resources/fonts/lucide-generated
 /public/build
 /public/fonts-manifest.dev.json
 /public/hot

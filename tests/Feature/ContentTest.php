@@ -243,6 +243,75 @@ test('content editor previews and saves form-based elements', function (): void 
         ->and($content->layout['elements'][0]['x'])->toBe(24);
 });
 
+test('content editor previews and saves a styled Lucide icon', function (): void {
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    $content->users()->attach($user);
+
+    Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->call('addElement')
+        ->call('changeElementType', 0, 'icon')
+        ->assertSeeHtmlInOrder([
+            __('Size'), __('Color (HEX)'), __('Horizontal alignment'), __('Vertical alignment'),
+            __('Lucide icon name'), __('Browse Lucide icons'),
+        ])
+        ->assertSee('https://lucide.dev/icons/', false)
+        ->assertDontSee(__('Font family'))
+        ->assertDontSee(__('Bold'))
+        ->set('elements.0.settings.icon', 'sun')
+        ->set('elements.0.style.font_size', 36)
+        ->set('elements.0.style.color', '#FF0000')
+        ->set('elements.0.style.align', 'center')
+        ->set('elements.0.style.vertical_align', 'middle')
+        ->call('preview')
+        ->assertHasNoErrors()
+        ->call('save')
+        ->assertHasNoErrors();
+
+    $element = $content->refresh()->layout['elements'][0];
+    expect($element['settings']['icon'])->toBe('sun');
+    expect($element['style'])->toMatchArray([
+        'font_size' => 36, 'color' => '#FF0000', 'align' => 'center', 'vertical_align' => 'middle',
+    ]);
+});
+
+test('content editor rejects invalid Lucide icon names', function (string $name): void {
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    $content->users()->attach($user);
+
+    Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->call('addElement')
+        ->call('changeElementType', 0, 'icon')
+        ->set('elements.0.settings.icon', $name)
+        ->call('preview')
+        ->assertHasErrors(['elements.0.settings.icon'])
+        ->call('save')
+        ->assertHasErrors(['elements.0.settings.icon']);
+
+    expect($content->refresh()->layout['elements'])->toBe([]);
+})->with(['', 'not-an-icon', '../home']);
+
+test('legacy home icon elements are normalized to the current Lucide name', function (): void {
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['layout' => ['elements' => [[
+        'type' => 'icon', 'settings' => ['icon' => 'home'],
+    ]]]]);
+    $content->users()->attach($user);
+
+    Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->assertSet('elements.0.settings.icon', 'house')
+        ->call('preview')
+        ->assertHasNoErrors()
+        ->call('save')
+        ->assertHasNoErrors();
+
+    expect($content->refresh()->layout['elements'][0]['settings']['icon'])->toBe('house');
+});
+
 test('content editor previews and saves the text formatting options', function (): void {
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create(['layout' => ['elements' => []]]);
@@ -265,8 +334,8 @@ test('content editor previews and saves the text formatting options', function (
             __('Bold'),
             __('Italic'),
             __('Underlined'),
-            __('Font size'),
-            __('Text color (HEX)'),
+            __('Size'),
+            __('Color (HEX)'),
             __('Horizontal alignment'),
             __('Vertical alignment'),
             __('Character spacing (px)'),
@@ -296,7 +365,7 @@ test('content editor previews and saves the text formatting options', function (
         ->assertSee(__('Maximum lines'))
         ->assertSee('aria-label="Choose logical color"', false)
         ->assertDontSee(__('Logical color helper'))
-        ->assertSee(__('Text color (HEX)'))
+        ->assertSee(__('Color (HEX)'))
         ->assertSee('data-flux-input-group', false)
         ->assertSee('wire:click="setLogicalColor(0, \'red\')"', false)
         ->assertSee(__('Red'))
@@ -335,7 +404,7 @@ test('date and time elements expose text styling and save custom formatting', fu
         ->call('changeElementType', 0, 'datetime')
         ->assertSeeHtmlInOrder([
             __('Font family'), __('Bold'), __('Italic'), __('Underlined'),
-            __('Font size'), __('Text color (HEX)'), __('Horizontal alignment'),
+            __('Size'), __('Color (HEX)'), __('Horizontal alignment'),
             __('Vertical alignment'), __('Date/time value'), __('Format'), __('Prefix'), __('Suffix'),
         ])
         ->assertDontSee(__('Wrap text'))
