@@ -16,8 +16,9 @@ interface RasterPainter
 
     /**
      * @param  array<int, int>  $points
+     * @param  array{}|array{fill_type: string, fill_color_2: string, gradient_type: string, gradient_angle: float, gradient_center_x: float, gradient_center_y: float}  $options
      */
-    public function shape(RasterImage $image, string $shape, string $fill, string $stroke, int $strokeWidth, array $points): void;
+    public function shape(RasterImage $image, string $shape, string $fill, string $stroke, int $strokeWidth, array $points, array $options = []): void;
 
     public function text(RasterImage $image, string $text, int $x, int $baseline, string $fontPath, int $fontSize, string $color): void;
 

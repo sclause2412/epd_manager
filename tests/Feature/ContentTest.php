@@ -243,6 +243,63 @@ test('content editor previews and saves form-based elements', function (): void 
         ->and($content->layout['elements'][0]['x'])->toBe(24);
 });
 
+test('editor switches between borderless and bordered previews without changing final preview', function (): void {
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create([
+        'base_width' => 60, 'base_height' => 40,
+        'layout' => ['elements' => [[
+            'type' => 'text', 'x' => 5, 'y' => 5, 'width' => 20, 'height' => 15,
+            'settings' => ['text' => ''],
+        ]]],
+    ]);
+    $content->users()->attach($user);
+    $images = resolve(PreviewImageStore::class);
+    $decoder = resolve(ImageManagerInterface::class);
+    $editor = Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->assertSeeHtmlInOrder(['wire:click="preview"', 'wire:click="preview(true)"', 'wire:click="openFinalView"'])
+        ->call('preview', true)
+        ->assertHasNoErrors();
+
+    $bordered = $decoder->decodeBinary($images->get($content->id, $user->id, $editor->get('renderedPreviewToken')));
+    expect($bordered->colorAt(5, 5)->toHex())->toBe('000000');
+
+    $editor->call('preview')->assertHasNoErrors();
+    $plain = $decoder->decodeBinary($images->get($content->id, $user->id, $editor->get('renderedPreviewToken')));
+    expect($plain->colorAt(5, 5)->toHex())->toBe('ffffff');
+
+    $editor->call('preview', true)->call('openFinalView')->assertHasNoErrors();
+    $final = $decoder->decodeBinary($images->get($content->id, $user->id, $editor->get('renderedPreviewToken')));
+    expect($final->colorAt(5, 5)->toHex())->toBe('ffffff');
+});
+
+test('editor shape guides appear only in the bordered preview', function (): void {
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create([
+        'base_width' => 101, 'base_height' => 101,
+        'layout' => ['elements' => [[
+            'type' => 'shape', 'x' => 10, 'y' => 10, 'width' => 81, 'height' => 81,
+            'settings' => ['shape' => 'star', 'inner_radius_ratio' => 0.5, 'stroke_color' => '#FFFFFF', 'fill_color' => '#FFFFFF'],
+        ]]],
+    ]);
+    $content->users()->attach($user);
+    $images = resolve(PreviewImageStore::class);
+    $decoder = resolve(ImageManagerInterface::class);
+    $editor = Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->call('preview', true)
+        ->assertHasNoErrors();
+
+    $bordered = $decoder->decodeBinary($images->get($content->id, $user->id, $editor->get('renderedPreviewToken')));
+    expect($bordered->colorAt(50, 10)->toHex())->toBe('ff0000')
+        ->and($bordered->colorAt(50, 29)->toHex())->toBe('00ff00');
+
+    $editor->call('openFinalView')->assertHasNoErrors();
+    $final = $decoder->decodeBinary($images->get($content->id, $user->id, $editor->get('renderedPreviewToken')));
+    expect($final->colorAt(50, 10)->toHex())->toBe('ffffff')
+        ->and($final->colorAt(50, 29)->toHex())->toBe('ffffff');
+});
+
 test('content editor previews and saves a styled Lucide icon', function (): void {
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create(['layout' => ['elements' => []]]);
@@ -274,6 +331,136 @@ test('content editor previews and saves a styled Lucide icon', function (): void
     expect($element['style'])->toMatchArray([
         'font_size' => 36, 'color' => '#FF0000', 'align' => 'center', 'vertical_align' => 'middle',
     ]);
+});
+
+test('content editor configures previews and saves shape options', function (): void {
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    $content->users()->attach($user);
+
+    Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->call('addElement')
+        ->call('changeElementType', 0, 'shape')
+        ->assertDontSee(__('Shape (not ready)'))
+        ->assertDontSee(__('Fill color 2'))
+        ->set('elements.0.settings.shape', 'star')
+        ->set('elements.0.settings.fill_type', 'gradient')
+        ->assertSeeHtmlInOrder([
+            __('Corners / points'), __('Inner / outer radius ratio'), __('Stroke width'), __('Stroke color'),
+            __('Fill'), __('Fill color 1'), __('Fill color 2'), __('Gradient type'), __('Gradient angle (degrees)'),
+        ])
+        ->assertSee(__('Fill color 2'))
+        ->assertSee(__('Corners / points'))
+        ->assertSee(__('Inner / outer radius ratio'))
+        ->assertDontSee(__('Corner radius (px)'))
+        ->set('elements.0.settings.gradient_type', 'radial')
+        ->assertSeeHtmlInOrder([
+            __('Gradient type'), __('Gradient center X (%)'), __('Gradient center Y (%)'),
+        ])
+        ->assertDontSee(__('Gradient angle (degrees)'))
+        ->set('elements.0.settings.corners', 7)
+        ->set('elements.0.settings.inner_radius_ratio', 0.3)
+        ->set('elements.0.settings.fill_color_2', '#123456')
+        ->call('setShapeColor', 0, 'stroke_color', 'red')
+        ->call('preview')
+        ->assertHasNoErrors()
+        ->call('save')
+        ->assertHasNoErrors();
+
+    expect($content->refresh()->layout['elements'][0]['settings'])->toMatchArray([
+        'shape' => 'star', 'fill_type' => 'gradient', 'gradient_type' => 'radial',
+        'corners' => 7, 'inner_radius_ratio' => 0.3, 'fill_color_2' => '#123456', 'stroke_color' => '#FF0000',
+    ]);
+});
+
+test('content editor rejects invalid shape options', function (string $field, mixed $value): void {
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    $content->users()->attach($user);
+
+    Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->call('addElement')
+        ->call('changeElementType', 0, 'shape')
+        ->set('elements.0.settings.shape', 'star')
+        ->set('elements.0.settings.fill_type', 'gradient')
+        ->set('elements.0.settings.'.$field, $value)
+        ->call('save')
+        ->assertHasErrors(['elements.0.settings.'.$field]);
+
+    expect($content->refresh()->layout['elements'])->toBe([]);
+})->with([
+    ['corners', 2], ['inner_radius_ratio', 1], ['fill_color_2', 'invalid'], ['gradient_type', 'other'], ['stroke_width', -1],
+]);
+
+test('zero stroke width hides its color and can be previewed and saved', function (): void {
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    $content->users()->attach($user);
+
+    Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->call('addElement')
+        ->call('changeElementType', 0, 'shape')
+        ->set('elements.0.settings.shape', 'star')
+        ->assertSee(__('Stroke color'))
+        ->set('elements.0.settings.stroke_color', '')
+        ->set('elements.0.settings.stroke_width', '0')
+        ->assertDontSee(__('Stroke color'))
+        ->call('preview', true)
+        ->assertHasNoErrors()
+        ->call('save')
+        ->assertHasNoErrors()
+        ->set('elements.0.settings.stroke_width', 1)
+        ->assertSee(__('Stroke color'))
+        ->call('save')
+        ->assertHasErrors(['elements.0.settings.stroke_color']);
+
+    expect($content->refresh()->layout['elements'][0]['settings']['stroke_width'])->toBe('0');
+
+    Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->assertSet('elements.0.settings.stroke_width', '0')
+        ->assertDontSee(__('Stroke color'))
+        ->call('preview', true)
+        ->assertHasNoErrors();
+});
+
+test('the obsolete shape corner radius is removed when loading and saving a layout', function (): void {
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['layout' => ['elements' => [[
+        'type' => 'shape', 'settings' => ['shape' => 'rectangle', 'corner_radius' => 12],
+    ]]]]);
+    $content->users()->attach($user);
+
+    Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->assertDontSee(__('Corner radius (px)'))
+        ->call('save')
+        ->assertHasNoErrors();
+
+    expect($content->refresh()->layout['elements'][0]['settings'])->not->toHaveKey('corner_radius');
+});
+
+test('inactive shape settings do not prevent previewing or saving', function (): void {
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    $content->users()->attach($user);
+
+    Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->call('addElement')
+        ->call('changeElementType', 0, 'shape')
+        ->set('elements.0.settings.fill_type', 'gradient')
+        ->set('elements.0.settings.fill_color_2', '')
+        ->set('elements.0.settings.fill_type', 'none')
+        ->call('preview')
+        ->assertHasNoErrors()
+        ->call('save')
+        ->assertHasNoErrors();
+
+    expect($content->refresh()->layout['elements'][0]['settings']['fill_type'])->toBe('none');
 });
 
 test('content editor rejects invalid Lucide icon names', function (string $name): void {
@@ -523,7 +710,7 @@ test('month name presets can be selected saved and rendered', function (string $
     $elements = $editor->get('elements');
     $elements[0]['type'] = 'text';
     $elements[0]['settings'] = ['text' => $expected];
-    $png = resolve(ContentLayoutRenderer::class)->render($elements, 500, 80, showElementBounds: true);
+    $png = resolve(ContentLayoutRenderer::class)->render($elements, 500, 80);
 
     expect(resolve(PreviewImageStore::class)->get($content->id, $user->id, $editor->get('renderedPreviewToken')))->toBe($png);
 
@@ -561,7 +748,7 @@ test('British month name presets remain usable for existing elements but are not
     $elements = $editor->get('elements');
     $elements[0]['type'] = 'text';
     $elements[0]['settings'] = ['text' => $expected];
-    $png = resolve(ContentLayoutRenderer::class)->render($elements, 500, 80, showElementBounds: true);
+    $png = resolve(ContentLayoutRenderer::class)->render($elements, 500, 80);
 
     expect(resolve(PreviewImageStore::class)->get($content->id, $user->id, $editor->get('renderedPreviewToken')))->toBe($png);
 
@@ -727,7 +914,7 @@ test('fixed content language hides and overrides the saved element choice', func
     $elements = $editor->get('elements');
     $elements[0]['type'] = 'text';
     $elements[0]['settings'] = ['text' => $expected];
-    $png = resolve(ContentLayoutRenderer::class)->render($elements, 500, 80, showElementBounds: true);
+    $png = resolve(ContentLayoutRenderer::class)->render($elements, 500, 80);
 
     expect(resolve(PreviewImageStore::class)->get($content->id, $user->id, $editor->get('renderedPreviewToken')))->toBe($png);
 })->with([
@@ -765,7 +952,7 @@ test('individual content saves and renders different languages per date element'
     $images = resolve(PreviewImageStore::class);
 
     expect($images->get($content->id, $user->id, $editor->get('renderedPreviewToken')))
-        ->toBe($renderer->render($elements, 500, 120, showElementBounds: true));
+        ->toBe($renderer->render($elements, 500, 120));
 
     $editor->call('openFinalView')->assertHasNoErrors();
     $expectedFinal = $renderer->render($elements, 500, 120);
@@ -860,7 +1047,7 @@ test('editor and final previews render the content language', function (): void 
     $elements[0]['settings'] = ['text' => 'Montag'];
     $renderer = resolve(ContentLayoutRenderer::class);
     $images = resolve(PreviewImageStore::class);
-    $expectedPreview = $renderer->render($elements, 500, 80, showElementBounds: true);
+    $expectedPreview = $renderer->render($elements, 500, 80);
     $expectedFinal = $renderer->render($elements, 500, 80);
 
     expect($images->get($content->id, $user->id, $editor->get('renderedPreviewToken')))->toBe($expectedPreview);
@@ -1003,7 +1190,7 @@ test('rendered content previews are PNGs and are bound to the requesting user', 
         for ($x = 0; $x < $image->width(); $x++) {
             $pixel = (int) hexdec(substr($image->colorAt($x, $y)->toHex(), 0, 6));
             $redPixels += (($pixel >> 16) & 0xFF) > 200 && (($pixel >> 8) & 0xFF) < 80 && ($pixel & 0xFF) < 80 ? 1 : 0;
-            $isBoundary = (($pixel >> 16) & 0xFF) === 128 && (($pixel >> 8) & 0xFF) === 128 && ($pixel & 0xFF) === 128;
+            $isBoundary = $pixel === 0;
             $boundaryPixels += $isBoundary ? 1 : 0;
             if ($isBoundary && $y === 1) {
                 $edgePixels['top']++;
@@ -1053,7 +1240,7 @@ test('content editor preserves its draft when returning from the final view', fu
 
     Livewire::actingAs($user)
         ->test('pages::contents.editor', ['content' => $content])
-        ->assertSee(__('Final view'))
+        ->assertSee(__('Final preview'))
         ->call('addElement')
         ->set('elements.1.settings.text', 'Draft layout text')
         ->set('newContentName', 'Draft copy name')

@@ -11,6 +11,106 @@ use Illuminate\Support\Facades\File;
 use Illuminate\Support\Str;
 use Intervention\Image\Interfaces\ImageManagerInterface;
 
+test('element bounds are solid black and two pixels wide only when requested', function (int $width, int $height): void {
+    $renderer = resolve(ContentLayoutRenderer::class);
+    $images = resolve(ImageManagerInterface::class);
+    $elements = [
+        ['type' => 'text', 'x' => 3, 'y' => 4, 'width' => $width, 'height' => $height, 'settings' => ['text' => '']],
+        ['type' => 'text', 'x' => 20, 'y' => 4, 'width' => 5, 'height' => 5, 'enabled' => false],
+    ];
+    $plain = $images->decodeBinary($renderer->render($elements, 30, 20));
+    $bordered = $images->decodeBinary($renderer->render($elements, 30, 20, showElementBounds: true));
+
+    for ($y = 0; $y < 20; $y++) {
+        for ($x = 0; $x < 30; $x++) {
+            $inside = $x >= 3 && $x < 3 + $width && $y >= 4 && $y < 4 + $height;
+            $border = $inside && ($x < 5 || $x >= 3 + $width - 2 || $y < 6 || $y >= 4 + $height - 2);
+
+            expect($plain->colorAt($x, $y)->toHex())->toBe('ffffff')
+                ->and($bordered->colorAt($x, $y)->toHex())->toBe($border ? '000000' : 'ffffff');
+        }
+    }
+})->with([[12, 10], [1, 8], [8, 1], [2, 2]]);
+
+test('editor bounds display red circumferences only for circular shapes', function (string $shape, bool $hasGuide): void {
+    $renderer = resolve(ContentLayoutRenderer::class);
+    $element = [
+        'type' => 'shape', 'x' => 10, 'y' => 10, 'width' => 81, 'height' => 61,
+        'settings' => ['shape' => $shape, 'stroke_color' => '#FFFFFF', 'fill_color' => '#FFFFFF'],
+    ];
+    $images = resolve(ImageManagerInterface::class);
+    $preview = $images->decodeBinary($renderer->render([$element], 101, 81, showElementBounds: true));
+    $output = $images->decodeBinary($renderer->render([$element], 101, 81));
+
+    expect($preview->colorAt(50, 10)->toHex())->toBe($hasGuide ? 'ff0000' : '000000')
+        ->and($preview->colorAt(50, 11)->toHex())->toBe($hasGuide ? 'ff0000' : '000000')
+        ->and($preview->colorAt(10, 10)->toHex())->toBe('000000')
+        ->and($output->colorAt(50, 10)->toHex())->toBe('ffffff');
+})->with([
+    ['circle', true], ['polygon', true], ['star', true], ['rectangle', false], ['line', false],
+]);
+
+test('star editor guide follows the configured inner radius and is absent from output', function (float $ratio, int $top): void {
+    $renderer = resolve(ContentLayoutRenderer::class);
+    $element = [
+        'type' => 'shape', 'x' => 10, 'y' => 10, 'width' => 81, 'height' => 81,
+        'settings' => ['shape' => 'star', 'stroke_color' => '#FFFFFF', 'fill_color' => '#FFFFFF', 'inner_radius_ratio' => $ratio],
+    ];
+    $images = resolve(ImageManagerInterface::class);
+    $preview = $images->decodeBinary($renderer->render([$element], 101, 101, showElementBounds: true));
+    $output = $images->decodeBinary($renderer->render([$element], 101, 101));
+
+    expect($preview->colorAt(50, $top)->toHex())->toBe('00ff00')
+        ->and($preview->colorAt(50, $top + 1)->toHex())->toBe('00ff00')
+        ->and($preview->colorAt(50, 50)->toHex())->toBe('ffffff')
+        ->and($output->colorAt(50, $top)->toHex())->toBe('ffffff');
+})->with([[0.5, 29], [0.25, 39]]);
+
+test('star guides account for the inset of wide strokes', function (): void {
+    $image = resolve(ImageManagerInterface::class)->decodeBinary(resolve(ContentLayoutRenderer::class)->render([[
+        'type' => 'shape', 'x' => 10, 'y' => 10, 'width' => 101, 'height' => 101,
+        'settings' => [
+            'shape' => 'star', 'stroke_width' => 11, 'inner_radius_ratio' => 0.5,
+            'fill_color' => '#FFFFFF', 'stroke_color' => '#FFFFFF',
+        ],
+    ]], 121, 121, showElementBounds: true));
+
+    expect($image->colorAt(60, 14)->toHex())->toBe('ff0000')
+        ->and($image->colorAt(60, 15)->toHex())->toBe('ff0000')
+        ->and($image->colorAt(60, 37)->toHex())->toBe('00ff00')
+        ->and($image->colorAt(60, 38)->toHex())->toBe('00ff00');
+});
+
+test('star inner guide remains centered for even and odd dimensions', function (int $size): void {
+    $image = resolve(ImageManagerInterface::class)->decodeBinary(resolve(ContentLayoutRenderer::class)->render([[
+        'type' => 'shape', 'width' => $size, 'height' => $size,
+        'settings' => ['shape' => 'star', 'inner_radius_ratio' => 0.5, 'stroke_color' => '#FFFFFF', 'fill_color' => '#FFFFFF'],
+    ]], $size, $size, showElementBounds: true));
+
+    $center = intdiv($size, 2);
+    for ($position = 0; $position < $size; $position++) {
+        expect($image->colorAt($center, $position)->toHex())
+            ->toBe($image->colorAt($center, $size - 1 - $position)->toHex());
+    }
+})->with([80, 81]);
+
+test('shape guides rotate with the element and are omitted for disabled elements', function (): void {
+    $renderer = resolve(ContentLayoutRenderer::class);
+    $element = [
+        'type' => 'shape', 'x' => 50, 'y' => 50, 'width' => 61, 'height' => 41, 'anchor' => 'center', 'rotation' => 90,
+        'settings' => ['shape' => 'star', 'stroke_color' => '#FFFFFF', 'fill_color' => '#FFFFFF', 'inner_radius_ratio' => 0.5],
+    ];
+    $images = resolve(ImageManagerInterface::class);
+    $preview = $images->decodeBinary($renderer->render([$element], 101, 101, showElementBounds: true));
+    $element['enabled'] = false;
+    $disabled = $images->decodeBinary($renderer->render([$element], 101, 101, showElementBounds: true));
+
+    expect($preview->colorAt(30, 50)->toHex())->toBe('ff0000')
+        ->and($preview->colorAt(40, 50)->toHex())->toBe('00ff00')
+        ->and($disabled->colorAt(30, 50)->toHex())->toBe('ffffff')
+        ->and($disabled->colorAt(40, 50)->toHex())->toBe('ffffff');
+});
+
 test('GD previews preserve the reference pixels for rotated elements', function (string $shape, string $expectedHash): void {
     $element = [
         'type' => $shape === 'text' ? 'text' : 'shape',
@@ -44,12 +144,12 @@ test('GD previews preserve the reference pixels for rotated elements', function 
 
     expect(hash('sha256', $pixels))->toBe($expectedHash);
 })->with([
-    ['rectangle', '9b68e7e8d8ba7966cf6551dd454896355e38889ac5749856368d21ad1bdaa0d5'],
-    ['line', '20e07b8e45463136444d55f4789a86cc1becc8b4bdb6df8b256f2c262effb4ff'],
-    ['circle', '53523bf7436a63e9a62eb049d68be2a3dd46d32bbd23f2ca7a7f13048bc6a812'],
-    ['polygon', '5feff78beb3d470e16c872099fd2a4f6f74447efc1411af8eab891c2028ae078'],
-    ['star', '325c1a6d966a99e46f7bb02b22a82d9ff98bb6ed33b42662cbc8446560e2b9fb'],
-    ['text', '8a00baf99750097868e99b023fa265cde86c3b99f03326a711f16e57b119af63'],
+    ['rectangle', '9da0c761e59bf0ae31b2633ba130576031004ffd156be21a791ab9d10547e449'],
+    ['line', '4137d660323bf0d76f3561a5a671cf8b4cc0ea64be05224adcdacaa955d8ea8e'],
+    ['circle', '08013f8046c446e0943d2a203254675cb000c85e806b7cc0fd1b90ec4e62148b'],
+    ['polygon', '4f991399d3aed424afeab57bfff0c1f29d9026baecc665eb03ac37a83a7c7b35'],
+    ['star', '6f39394c05bd64d69d2db0a2f947a325734005a44611396c956c858e1dafdb7d'],
+    ['text', 'b51f8be3ac788b6a5dece7f82df110746c225b3f7d75cb2c8aed00dcbd90ce7e'],
 ]);
 
 test('content previews use the bound raster painter', function (): void {
@@ -79,10 +179,10 @@ test('content previews use the bound raster painter', function (): void {
             $this->delegate->line($image, $x1, $y1, $x2, $y2, $color, $width);
         }
 
-        public function shape(RasterImage $image, string $shape, string $fill, string $stroke, int $strokeWidth, array $points): void
+        public function shape(RasterImage $image, string $shape, string $fill, string $stroke, int $strokeWidth, array $points, array $options = []): void
         {
             $this->shapes++;
-            $this->delegate->shape($image, $shape, $fill, $stroke, $strokeWidth, $points);
+            $this->delegate->shape($image, $shape, $fill, $stroke, $strokeWidth, $points, $options);
         }
 
         public function text(RasterImage $image, string $text, int $x, int $baseline, string $fontPath, int $fontSize, string $color): void
@@ -112,6 +212,312 @@ test('content previews use the bound raster painter', function (): void {
 
     expect($painter->shapes)->toBe(1);
     expect($image->colorAt(5, 5)->toHex())->toBe('ff0000');
+});
+
+test('shapes render transparent, solid and linear gradient fills over existing content', function (): void {
+    $renderer = resolve(ContentLayoutRenderer::class);
+    $images = resolve(ImageManagerInterface::class);
+    $background = ['type' => 'shape', 'width' => 21, 'height' => 21, 'settings' => ['fill_color' => '#0000FF', 'stroke_color' => '#0000FF']];
+    $shape = ['type' => 'shape', 'width' => 21, 'height' => 21, 'settings' => [
+        'shape' => 'rectangle', 'fill_type' => 'none', 'fill_color' => '#FF0000', 'fill_color_2' => '#FFFFFF',
+        'stroke_color' => '#000000', 'stroke_width' => 1,
+    ]];
+
+    $none = $images->decodeBinary($renderer->render([$background, $shape], 21, 21));
+    expect($none->colorAt(10, 10)->toHex())->toBe('0000ff')
+        ->and($none->colorAt(0, 0)->toHex())->toBe('000000');
+
+    $shape['settings']['fill_type'] = 'solid';
+    $solid = $images->decodeBinary($renderer->render([$background, $shape], 21, 21));
+    expect($solid->colorAt(10, 10)->toHex())->toBe('ff0000');
+
+    $shape['settings']['fill_type'] = 'gradient';
+    $shape['settings']['gradient_angle'] = 0;
+    $gradient = $images->decodeBinary($renderer->render([$background, $shape], 21, 21));
+    expect($gradient->colorAt(2, 10)->toHex())->toBe('ff1a1a')
+        ->and($gradient->colorAt(18, 10)->toHex())->toBe('ffe6e6')
+        ->and($gradient->colorAt(0, 10)->toHex())->toBe('000000');
+});
+
+test('zero width shapes render their fill without a stroke', function (string $shape): void {
+    $renderer = resolve(ContentLayoutRenderer::class);
+    $images = resolve(ImageManagerInterface::class);
+    $element = ['type' => 'shape', 'width' => 41, 'height' => 41, 'settings' => [
+        'shape' => $shape, 'stroke_width' => 0, 'stroke_color' => '', 'fill_type' => 'solid', 'fill_color' => '#FF0000',
+    ]];
+    $solid = $images->decodeBinary($renderer->render([$element], 41, 41));
+    $element['settings']['fill_type'] = 'none';
+    $empty = $images->decodeBinary($renderer->render([$element], 41, 41));
+
+    for ($y = 0; $y < 41; $y++) {
+        for ($x = 0; $x < 41; $x++) {
+            expect($solid->colorAt($x, $y)->toHex())->not->toBe('000000')
+                ->and($empty->colorAt($x, $y)->toHex())->toBe('ffffff');
+        }
+    }
+    expect($solid->colorAt(20, 20)->toHex())->toBe('ff0000')
+        ->and($solid->colorAt(20, 0)->toHex())->toBe('ff0000');
+})->with(['rectangle', 'circle', 'polygon', 'star']);
+
+test('zero width unfilled shapes and lines preserve underlying content', function (string $shape): void {
+    $renderer = resolve(ContentLayoutRenderer::class);
+    $background = ['type' => 'shape', 'width' => 41, 'height' => 41, 'settings' => [
+        'fill_color' => '#0000FF', 'stroke_color' => '#0000FF',
+    ]];
+    $invisible = ['type' => 'shape', 'width' => 41, 'height' => 41, 'settings' => [
+        'shape' => $shape, 'stroke_width' => 0, 'fill_type' => 'none',
+    ]];
+
+    expect($renderer->render([$background, $invisible], 41, 41))
+        ->toBe($renderer->render([$background], 41, 41));
+})->with(['rectangle', 'circle', 'polygon', 'star', 'line']);
+
+test('zero width line is invisible', function (): void {
+    $image = resolve(ImageManagerInterface::class)->decodeBinary(resolve(ContentLayoutRenderer::class)->render([[
+        'type' => 'shape', 'width' => 21, 'height' => 21,
+        'settings' => ['shape' => 'line', 'stroke_width' => 0],
+    ]], 21, 21));
+
+    for ($y = 0; $y < 21; $y++) {
+        for ($x = 0; $x < 21; $x++) {
+            expect($image->colorAt($x, $y)->toHex())->toBe('ffffff');
+        }
+    }
+});
+
+test('zero width shape can render gradient fills and editor guides', function (): void {
+    $image = resolve(ImageManagerInterface::class)->decodeBinary(resolve(ContentLayoutRenderer::class)->render([[
+        'type' => 'shape', 'width' => 41, 'height' => 41,
+        'settings' => [
+            'shape' => 'star', 'stroke_width' => 0, 'fill_type' => 'gradient',
+            'fill_color' => '#FF0000', 'fill_color_2' => '#FFFFFF',
+        ],
+    ]], 41, 41, showElementBounds: true));
+
+    expect($image->colorAt(20, 0)->toHex())->toBe('ff0000')
+        ->and($image->colorAt(20, 10)->toHex())->toBe('00ff00')
+        ->and($image->colorAt(20, 20)->toHex())->toBe('ff8080');
+});
+
+test('radial gradients honor their center and circles honor stroke width', function (): void {
+    $element = ['type' => 'shape', 'width' => 41, 'height' => 41, 'settings' => [
+        'shape' => 'circle', 'fill_type' => 'gradient', 'fill_color' => '#FF0000',
+        'fill_color_2' => '#FFFFFF', 'stroke_color' => '#000000', 'stroke_width' => 4,
+        'gradient_type' => 'radial', 'gradient_center_x' => 25, 'gradient_center_y' => 50,
+    ]];
+    $image = resolve(ImageManagerInterface::class)->decodeBinary(resolve(ContentLayoutRenderer::class)->render([$element], 41, 41));
+
+    expect($image->colorAt(10, 20)->toHex())->toBe('ff0000')
+        ->and($image->colorAt(30, 20)->toHex())->not->toBe('ff0000')
+        ->and($image->colorAt(20, 1)->toHex())->toBe('000000')
+        ->and($image->colorAt(20, 3)->toHex())->toBe('000000');
+});
+
+test('unfilled closed shapes preserve underlying pixels', function (string $shape): void {
+    $image = resolve(ImageManagerInterface::class)->decodeBinary(resolve(ContentLayoutRenderer::class)->render([
+        ['type' => 'shape', 'width' => 41, 'height' => 41, 'settings' => ['fill_color' => '#0000FF', 'stroke_color' => '#0000FF']],
+        ['type' => 'shape', 'width' => 41, 'height' => 41, 'settings' => [
+            'shape' => $shape, 'fill_type' => 'none', 'stroke_color' => '#FF0000', 'stroke_width' => 2,
+        ]],
+    ], 41, 41));
+
+    expect($image->colorAt(20, 20)->toHex())->toBe('0000ff')
+        ->and($image->colorAt(20, 0)->toHex())->toBe('ff0000');
+})->with(['rectangle', 'circle', 'polygon', 'star']);
+
+test('rectangle outlines have the requested width inside their bounds', function (): void {
+    $image = resolve(ImageManagerInterface::class)->decodeBinary(resolve(ContentLayoutRenderer::class)->render([[
+        'type' => 'shape', 'width' => 21, 'height' => 21,
+        'settings' => ['fill_type' => 'none', 'stroke_color' => '#000000', 'stroke_width' => 4],
+    ]], 21, 21));
+
+    expect($image->colorAt(3, 10)->toHex())->toBe('000000')
+        ->and($image->colorAt(4, 10)->toHex())->toBe('ffffff')
+        ->and($image->colorAt(17, 10)->toHex())->toBe('000000');
+});
+
+test('rectangle outlines have round joins and preserve the selected fill', function (string $fillType, string $center): void {
+    $image = resolve(ImageManagerInterface::class)->decodeBinary(resolve(ContentLayoutRenderer::class)->render([[
+        'type' => 'shape', 'width' => 41, 'height' => 41,
+        'settings' => [
+            'shape' => 'rectangle', 'fill_type' => $fillType,
+            'stroke_color' => '#000000', 'stroke_width' => 4,
+            'fill_color' => '#FF0000', 'fill_color_2' => '#FFFFFF',
+        ],
+    ]], 41, 41));
+
+    expect($image->colorAt(0, 0)->toHex())->toBe('ffffff')
+        ->and($image->colorAt(20, 0)->toHex())->toBe('000000')
+        ->and($image->colorAt(20, 3)->toHex())->toBe('000000')
+        ->and($image->colorAt(0, 4)->toHex())->toBe('000000')
+        ->and($image->colorAt(20, 4)->toHex())->toBe(match ($fillType) {
+            'none' => 'ffffff', 'solid' => 'ff0000', default => 'ff8080',
+        })
+        ->and($image->colorAt(0, 20)->toHex())->toBe('000000')
+        ->and($image->colorAt(40, 20)->toHex())->toBe('000000')
+        ->and($image->colorAt(20, 40)->toHex())->toBe('000000')
+        ->and($image->colorAt(20, 20)->toHex())->toBe($center);
+})->with([['none', 'ffffff'], ['solid', 'ff0000'], ['gradient', 'ff8080']]);
+
+test('polygon and star strokes have round joins without filling their interiors', function (string $shape): void {
+    $renderer = resolve(ContentLayoutRenderer::class);
+    $images = resolve(ImageManagerInterface::class);
+    $element = ['type' => 'shape', 'width' => 81, 'height' => 81, 'settings' => [
+        'shape' => $shape, 'fill_type' => 'none', 'stroke_width' => 9,
+    ]];
+    $image = $images->decodeBinary($renderer->render([$element], 81, 81));
+
+    expect($image->colorAt(40, 0)->toHex())->toBe('000000')
+        ->and($image->colorAt(36, 0)->toHex())->toBe('ffffff')
+        ->and($image->colorAt(37, 1)->toHex())->toBe('000000')
+        ->and($image->colorAt(40, 40)->toHex())->toBe('ffffff');
+})->with(['polygon', 'star']);
+
+test('rounded unfilled shapes preserve the content beneath their corners and interiors', function (string $shape): void {
+    $image = resolve(ImageManagerInterface::class)->decodeBinary(resolve(ContentLayoutRenderer::class)->render([
+        ['type' => 'shape', 'width' => 41, 'height' => 41, 'settings' => ['fill_color' => '#0000FF', 'stroke_color' => '#0000FF']],
+        ['type' => 'shape', 'width' => 41, 'height' => 41, 'settings' => [
+            'shape' => $shape, 'fill_type' => 'none', 'stroke_color' => '#FF0000', 'stroke_width' => 6,
+        ]],
+    ], 41, 41));
+
+    expect($image->colorAt(0, 0)->toHex())->toBe('0000ff')
+        ->and($image->colorAt(20, 20)->toHex())->toBe('0000ff');
+})->with(['rectangle', 'polygon', 'star']);
+
+test('wide strokes are limited by the shape dimensions', function (): void {
+    $renderer = resolve(ContentLayoutRenderer::class);
+    $element = ['type' => 'shape', 'width' => 41, 'height' => 21, 'settings' => [
+        'shape' => 'rectangle', 'fill_type' => 'solid', 'stroke_width' => 100,
+    ]];
+    $image = resolve(ImageManagerInterface::class)->decodeBinary($renderer->render([$element], 41, 21));
+
+    expect($image->colorAt(0, 0)->toHex())->toBe('ffffff')
+        ->and($image->colorAt(20, 10)->toHex())->toBe('000000')
+        ->and($image->colorAt(20, 0)->toHex())->toBe('000000');
+});
+
+test('obsolete corner radius settings do not affect shape rendering', function (string $shape): void {
+    $renderer = resolve(ContentLayoutRenderer::class);
+    $element = ['type' => 'shape', 'width' => 41, 'height' => 41, 'settings' => [
+        'shape' => $shape, 'fill_type' => 'gradient', 'stroke_width' => 3,
+    ]];
+    $legacy = $renderer->render([$element], 41, 41);
+    $element['settings']['corner_radius'] = 20;
+
+    expect($renderer->render([$element], 41, 41))->toBe($legacy);
+})->with(['rectangle', 'polygon', 'star']);
+
+test('small rounded shapes with wide outlines remain renderable', function (string $shape): void {
+    $png = resolve(ContentLayoutRenderer::class)->render([[
+        'type' => 'shape', 'width' => 2, 'height' => 2,
+        'settings' => ['shape' => $shape, 'fill_type' => 'none', 'stroke_width' => 100],
+    ]], 2, 2);
+
+    expect($png)->toStartWith("\x89PNG\r\n\x1a\n");
+})->with(['rectangle', 'polygon', 'star']);
+
+test('circle outlines retain their width at all four bounds', function (int $size): void {
+    $image = resolve(ImageManagerInterface::class)->decodeBinary(resolve(ContentLayoutRenderer::class)->render([[
+        'type' => 'shape', 'width' => $size, 'height' => $size,
+        'settings' => ['shape' => 'circle', 'fill_type' => 'none', 'stroke_width' => 4],
+    ]], $size, $size));
+
+    $center = intdiv($size, 2);
+    for ($offset = 0; $offset < 4; $offset++) {
+        expect($image->colorAt($center, $offset)->toHex())->toBe('000000')
+            ->and($image->colorAt($center, $size - 1 - $offset)->toHex())->toBe('000000')
+            ->and($image->colorAt($offset, $center)->toHex())->toBe('000000')
+            ->and($image->colorAt($size - 1 - $offset, $center)->toHex())->toBe('000000');
+    }
+})->with([20, 21]);
+
+test('line shapes have round caps at both element edges', function (): void {
+    $image = resolve(ImageManagerInterface::class)->decodeBinary(resolve(ContentLayoutRenderer::class)->render([[
+        'type' => 'shape', 'width' => 41, 'height' => 9,
+        'settings' => ['shape' => 'line', 'fill_type' => 'none', 'stroke_width' => 5],
+    ]], 41, 9));
+
+    expect($image->colorAt(0, 2)->toHex())->toBe('000000')
+        ->and($image->colorAt(0, 0)->toHex())->toBe('ffffff')
+        ->and($image->colorAt(2, 0)->toHex())->toBe('000000')
+        ->and($image->colorAt(40, 6)->toHex())->toBe('000000')
+        ->and($image->colorAt(40, 8)->toHex())->toBe('ffffff')
+        ->and($image->colorAt(38, 8)->toHex())->toBe('000000');
+});
+
+test('even-width line caps fit inside both element edges', function (): void {
+    $image = resolve(ImageManagerInterface::class)->decodeBinary(resolve(ContentLayoutRenderer::class)->render([[
+        'type' => 'shape', 'width' => 41, 'height' => 9,
+        'settings' => ['shape' => 'line', 'stroke_width' => 4],
+    ]], 41, 9));
+
+    expect($image->colorAt(0, 1)->toHex())->toBe('000000')
+        ->and($image->colorAt(0, 2)->toHex())->toBe('000000')
+        ->and($image->colorAt(0, 0)->toHex())->toBe('ffffff')
+        ->and($image->colorAt(40, 6)->toHex())->toBe('000000')
+        ->and($image->colorAt(40, 7)->toHex())->toBe('000000')
+        ->and($image->colorAt(40, 8)->toHex())->toBe('ffffff');
+});
+
+test('the join radius grows with the stroke width', function (): void {
+    $renderer = resolve(ContentLayoutRenderer::class);
+    $images = resolve(ImageManagerInterface::class);
+    $element = ['type' => 'shape', 'width' => 41, 'height' => 41, 'settings' => [
+        'shape' => 'rectangle', 'fill_type' => 'none', 'stroke_width' => 4,
+    ]];
+    $narrow = $images->decodeBinary($renderer->render([$element], 41, 41));
+    $element['settings']['stroke_width'] = 8;
+    $wide = $images->decodeBinary($renderer->render([$element], 41, 41));
+
+    expect($narrow->colorAt(0, 1)->toHex())->toBe('000000')
+        ->and($wide->colorAt(0, 1)->toHex())->toBe('ffffff')
+        ->and($wide->colorAt(0, 4)->toHex())->toBe('000000');
+});
+
+test('diagonal strokes have the requested perpendicular width and round caps', function (): void {
+    $image = resolve(ImageManagerInterface::class)->decodeBinary(resolve(ContentLayoutRenderer::class)->render([[
+        'type' => 'shape', 'width' => 41, 'height' => 41,
+        'settings' => ['shape' => 'line', 'stroke_width' => 5],
+    ]], 41, 41));
+
+    expect($image->colorAt(0, 0)->toHex())->toBe('ffffff')
+        ->and($image->colorAt(0, 2)->toHex())->toBe('000000')
+        ->and($image->colorAt(20, 17)->toHex())->toBe('000000')
+        ->and($image->colorAt(20, 16)->toHex())->toBe('ffffff')
+        ->and($image->colorAt(20, 23)->toHex())->toBe('000000')
+        ->and($image->colorAt(20, 24)->toHex())->toBe('ffffff')
+        ->and($image->colorAt(40, 38)->toHex())->toBe('000000')
+        ->and($image->colorAt(40, 40)->toHex())->toBe('ffffff');
+});
+
+test('linear gradient direction is measured in element coordinates', function (): void {
+    $image = resolve(ImageManagerInterface::class)->decodeBinary(resolve(ContentLayoutRenderer::class)->render([[
+        'type' => 'shape', 'width' => 21, 'height' => 21,
+        'settings' => [
+            'shape' => 'rectangle', 'fill_type' => 'gradient', 'fill_color' => '#000000',
+            'fill_color_2' => '#FFFFFF', 'gradient_type' => 'linear', 'gradient_angle' => 90,
+        ],
+    ]], 21, 21));
+
+    expect($image->colorAt(10, 2)->toHex())->toBe('1a1a1a')
+        ->and($image->colorAt(10, 18)->toHex())->toBe('e6e6e6');
+});
+
+test('polygon corners and star inner radius change their rendered geometry', function (): void {
+    $renderer = resolve(ContentLayoutRenderer::class);
+    $element = ['type' => 'shape', 'width' => 51, 'height' => 51, 'settings' => [
+        'shape' => 'polygon', 'fill_type' => 'solid', 'corners' => 3,
+    ]];
+    $triangle = $renderer->render([$element], 51, 51);
+    $element['settings']['corners'] = 6;
+    expect($renderer->render([$element], 51, 51))->not->toBe($triangle);
+
+    $element['settings']['shape'] = 'star';
+    $element['settings']['inner_radius_ratio'] = 0.2;
+    $narrow = $renderer->render([$element], 51, 51);
+    $element['settings']['inner_radius_ratio'] = 0.8;
+    expect($renderer->render([$element], 51, 51))->not->toBe($narrow);
 });
 
 test('content previews render wrapped and domain-specific text elements', function (): void {

@@ -25,7 +25,7 @@ new #[Title('Content editor')] class extends Component
         'weather' => 'Weather (not ready)',
         'calendar' => 'Calendar (not ready)',
         'image' => 'Image (not ready)',
-        'shape' => 'Shape (not ready)',
+        'shape' => 'Shape',
         'icon' => 'Lucide icon',
         'qr' => 'QR code (not ready)',
         'barcode' => 'Barcode (not ready)',
@@ -141,6 +141,17 @@ new #[Title('Content editor')] class extends Component
         $this->elements[$index]['style'] = $style;
     }
 
+    public function setShapeColor(int $index, string $field, string $color): void
+    {
+        $this->authorizeEditor();
+        abort_unless(isset($this->elements[$index]) && $this->elements[$index]['type'] === 'shape', 404);
+        abort_unless(in_array($field, ['stroke_color', 'fill_color', 'fill_color_2'], true), 422);
+        abort_unless(array_key_exists($color, LogicalColors::REFERENCE_HEX), 422);
+        abort_unless(is_array($this->elements[$index]['settings'] ?? null), 422);
+
+        $this->elements[$index]['settings'][$field] = LogicalColors::REFERENCE_HEX[$color];
+    }
+
     public function addElement(): void
     {
         $this->authorizeEditor();
@@ -209,7 +220,7 @@ new #[Title('Content editor')] class extends Component
         $this->previewSignature = null;
     }
 
-    public function preview(ContentLayoutRenderer $renderer, PreviewImageStore $previewImages): void
+    public function preview(ContentLayoutRenderer $renderer, PreviewImageStore $previewImages, bool $showElementBounds = false): void
     {
         $content = $this->authorizeEditor();
         if ($this->contentLanguage !== $content->language) {
@@ -220,7 +231,7 @@ new #[Title('Content editor')] class extends Component
         $userId = Auth::id();
         abort_unless(is_string($userId), 403);
 
-        $png = $renderer->render(array_values($this->elements), $this->baseWidth, $this->baseHeight, $this->contentRotation, showElementBounds: true, language: $content->language);
+        $png = $renderer->render(array_values($this->elements), $this->baseWidth, $this->baseHeight, $this->contentRotation, showElementBounds: $showElementBounds, language: $content->language);
         $this->renderedPreviewToken = $previewImages->put($content->id, $userId, $png);
         $this->previewSignature = $this->elementsSignature();
     }
@@ -486,7 +497,20 @@ new #[Title('Content editor')] class extends Component
             'weather' => ['location' => '', 'units' => 'metric'],
             'calendar' => ['source' => '', 'days' => 7],
             'image' => ['asset' => '', 'mode' => 'contain'],
-            'shape' => ['shape' => 'rectangle', 'fill_color' => '#000000', 'stroke_color' => '#000000', 'stroke_width' => 1],
+            'shape' => [
+                'shape' => 'rectangle',
+                'fill_type' => 'solid',
+                'fill_color' => '#000000',
+                'fill_color_2' => '#FFFFFF',
+                'stroke_color' => '#000000',
+                'stroke_width' => 1,
+                'gradient_type' => 'linear',
+                'gradient_angle' => 0,
+                'gradient_center_x' => 50,
+                'gradient_center_y' => 50,
+                'corners' => 5,
+                'inner_radius_ratio' => 0.45,
+            ],
             'icon' => ['icon' => 'house'],
             'qr' => ['value' => ''],
             'barcode' => ['value' => '', 'format' => 'code128'],
@@ -543,10 +567,6 @@ new #[Title('Content editor')] class extends Component
             'elements.*.settings.days' => ['nullable', 'integer', 'min:1', 'max:30'],
             'elements.*.settings.asset' => ['nullable', 'string', 'max:255'],
             'elements.*.settings.mode' => ['nullable', 'string', Rule::in(['contain', 'cover', 'crop', 'fit'])],
-            'elements.*.settings.shape' => ['nullable', 'string', Rule::in(['rectangle', 'circle', 'line', 'polygon', 'star'])],
-            'elements.*.settings.fill_color' => ['nullable', 'string', 'regex:/^(#[0-9A-Fa-f]{6}|black|white|red|yellow)$/'],
-            'elements.*.settings.stroke_color' => ['nullable', 'string', 'regex:/^(#[0-9A-Fa-f]{6}|black|white|red|yellow)$/'],
-            'elements.*.settings.stroke_width' => ['nullable', 'integer', 'min:1', 'max:100'],
             'elements.*.settings.icon' => ['nullable', 'string', 'max:100'],
             'elements.*.settings.value' => ['nullable', 'string', 'max:2000'],
             'elements.*.settings.chart_type' => ['nullable', 'string', Rule::in(['bar', 'line', 'pie'])],
@@ -560,6 +580,47 @@ new #[Title('Content editor')] class extends Component
 
             if (($element['type'] ?? null) === 'icon') {
                 $rules["elements.$index.settings.icon"] = ['required', 'string', 'max:100', Rule::in(LucideFont::names())];
+            }
+
+            if (($element['type'] ?? null) === 'shape') {
+                $settings = is_array($element['settings'] ?? null) ? $element['settings'] : [];
+                $fields = ['shape', 'stroke_width'];
+                if (! is_numeric($settings['stroke_width'] ?? null) || (float) $settings['stroke_width'] !== 0.0) {
+                    $fields[] = 'stroke_color';
+                }
+                if (($settings['shape'] ?? null) !== 'line') {
+                    $fields[] = 'fill_type';
+                    if (($settings['fill_type'] ?? null) !== 'none') {
+                        $fields[] = 'fill_color';
+                    }
+                    if (($settings['fill_type'] ?? null) === 'gradient') {
+                        $fields = array_merge($fields, ['fill_color_2', 'gradient_type']);
+                        $fields = array_merge($fields, ($settings['gradient_type'] ?? null) === 'radial' ? ['gradient_center_x', 'gradient_center_y'] : ['gradient_angle']);
+                    }
+                }
+                if (in_array($settings['shape'] ?? null, ['polygon', 'star'], true)) {
+                    $fields[] = 'corners';
+                }
+                if (($settings['shape'] ?? null) === 'star') {
+                    $fields[] = 'inner_radius_ratio';
+                }
+                $shapeRules = [
+                    'shape' => ['required', 'string', Rule::in(['rectangle', 'circle', 'line', 'polygon', 'star'])],
+                    'fill_type' => ['required', 'string', Rule::in(['none', 'solid', 'gradient'])],
+                    'fill_color' => ['required', 'string', 'regex:/^(#[0-9A-Fa-f]{6}|black|white|red|yellow)$/'],
+                    'fill_color_2' => ['required', 'string', 'regex:/^(#[0-9A-Fa-f]{6}|black|white|red|yellow)$/'],
+                    'stroke_color' => ['required', 'string', 'regex:/^(#[0-9A-Fa-f]{6}|black|white|red|yellow)$/'],
+                    'stroke_width' => ['required', 'integer', 'min:0', 'max:100'],
+                    'gradient_type' => ['required', 'string', Rule::in(['linear', 'radial'])],
+                    'gradient_angle' => ['required', 'numeric', 'min:-360', 'max:360'],
+                    'gradient_center_x' => ['required', 'numeric', 'min:0', 'max:100'],
+                    'gradient_center_y' => ['required', 'numeric', 'min:0', 'max:100'],
+                    'corners' => ['required', 'integer', 'min:3', 'max:100'],
+                    'inner_radius_ratio' => ['required', 'numeric', 'min:0.01', 'max:0.99'],
+                ];
+                foreach ($fields as $field) {
+                    $rules["elements.$index.settings.$field"] = $shapeRules[$field];
+                }
             }
 
             if (($element['type'] ?? null) !== 'datetime') {
@@ -621,6 +682,9 @@ new #[Title('Content editor')] class extends Component
                 $normalized['style']['color'] = LogicalColors::REFERENCE_HEX[$storedColor];
             }
             $storedSettings = is_array($element['settings'] ?? null) ? $this->normalizeElementData($element['settings']) : [];
+            if ($type === 'shape') {
+                unset($storedSettings['corner_radius']);
+            }
             $normalized['settings'] = array_merge($this->defaultSettings($type), $storedSettings);
             if ($type === 'icon' && $normalized['settings']['icon'] === 'home') {
                 $normalized['settings']['icon'] = 'house';
@@ -937,7 +1001,7 @@ new #[Title('Content editor')] class extends Component
                             <flux:textarea wire:model="elements.{{ $index }}.settings.text"
                                 label="{{ __('Text') }}" maxlength="4000" />
                         @endif
-                    @else
+                    @elseif ($element['type'] !== 'shape')
                         <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
                             <flux:input wire:model="elements.{{ $index }}.style.font_size" type="number"
                                 label="{{ __('Size') }}" min="1" max="512" />
@@ -1063,8 +1127,8 @@ new #[Title('Content editor')] class extends Component
                                     </flux:select>
                                 </div>
                             @elseif ($element['type'] === 'shape')
-                                <div class="grid gap-4 sm:grid-cols-2">
-                                    <flux:select wire:model="elements.{{ $index }}.settings.shape"
+                                <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                                    <flux:select wire:model.live="elements.{{ $index }}.settings.shape"
                                         label="{{ __('Shape') }}">
                                         <flux:select.option value="rectangle">{{ __('Rectangle') }}
                                         </flux:select.option>
@@ -1073,13 +1137,110 @@ new #[Title('Content editor')] class extends Component
                                         <flux:select.option value="polygon">{{ __('Polygon') }}</flux:select.option>
                                         <flux:select.option value="star">{{ __('Star') }}</flux:select.option>
                                     </flux:select>
-                                    <flux:input wire:model="elements.{{ $index }}.settings.fill_color"
-                                        label="{{ __('Fill color') }}" placeholder="#000000" />
-                                    <flux:input wire:model="elements.{{ $index }}.settings.stroke_color"
-                                        label="{{ __('Stroke color') }}" placeholder="#000000" />
-                                    <flux:input wire:model="elements.{{ $index }}.settings.stroke_width"
-                                        type="number" label="{{ __('Stroke width') }}" min="1"
+                                    @if (in_array($element['settings']['shape'], ['polygon', 'star'], true))
+                                        <flux:input wire:model="elements.{{ $index }}.settings.corners"
+                                            type="number" min="3" max="100"
+                                            label="{{ __('Corners / points') }}" />
+                                    @endif
+                                    @if ($element['settings']['shape'] === 'star')
+                                        <flux:input
+                                            wire:model="elements.{{ $index }}.settings.inner_radius_ratio"
+                                            type="number" step="0.01" min="0.01" max="0.99"
+                                            label="{{ __('Inner / outer radius ratio') }}" />
+                                    @endif
+                                    <flux:input wire:model.live="elements.{{ $index }}.settings.stroke_width"
+                                        type="number" label="{{ __('Stroke width') }}" min="0"
                                         max="100" />
+                                    @if (!is_numeric($element['settings']['stroke_width']) || (float) $element['settings']['stroke_width'] !== 0.0)
+                                        <flux:field>
+                                            <flux:label>{{ __('Stroke color') }}</flux:label>
+                                            <flux:input.group>
+                                                <flux:input
+                                                    wire:model="elements.{{ $index }}.settings.stroke_color"
+                                                    placeholder="#000000" />
+                                                <flux:dropdown position="bottom" align="end">
+                                                    <flux:button type="button" variant="outline" icon="chevron-down"
+                                                        aria-label="{{ __('Choose logical color') }}" />
+                                                    <flux:menu>
+                                                        @foreach ($this->logicalColors() as $color => $colorLabel)
+                                                            <flux:menu.item as="button" type="button"
+                                                                wire:click="setShapeColor({{ $index }}, 'stroke_color', '{{ $color }}')"
+                                                                data-editor-change="true">{{ $colorLabel }}
+                                                            </flux:menu.item>
+                                                        @endforeach
+                                                    </flux:menu>
+                                                </flux:dropdown>
+                                            </flux:input.group>
+                                            <flux:error name="elements.{{ $index }}.settings.stroke_color" />
+                                        </flux:field>
+                                    @endif
+                                    @if ($element['settings']['shape'] !== 'line')
+                                        <flux:select
+                                            wire:model.live="elements.{{ $index }}.settings.fill_type"
+                                            label="{{ __('Fill') }}">
+                                            <flux:select.option value="none">{{ __('None') }}
+                                            </flux:select.option>
+                                            <flux:select.option value="solid">{{ __('Solid') }}
+                                            </flux:select.option>
+                                            <flux:select.option value="gradient">{{ __('Gradient') }}
+                                            </flux:select.option>
+                                        </flux:select>
+                                    @endif
+                                    @foreach (['fill_color' => __('Fill color 1'), 'fill_color_2' => __('Fill color 2')] as $field => $label)
+                                        @if (
+                                            $element['settings']['shape'] !== 'line' &&
+                                                $element['settings']['fill_type'] !== 'none' &&
+                                                ($field !== 'fill_color_2' || $element['settings']['fill_type'] === 'gradient'))
+                                            <flux:field>
+                                                <flux:label>{{ $label }}</flux:label>
+                                                <flux:input.group>
+                                                    <flux:input
+                                                        wire:model="elements.{{ $index }}.settings.{{ $field }}"
+                                                        placeholder="#000000" />
+                                                    <flux:dropdown position="bottom" align="end">
+                                                        <flux:button type="button" variant="outline"
+                                                            icon="chevron-down"
+                                                            aria-label="{{ __('Choose logical color') }}" />
+                                                        <flux:menu>
+                                                            @foreach ($this->logicalColors() as $color => $colorLabel)
+                                                                <flux:menu.item as="button" type="button"
+                                                                    wire:click="setShapeColor({{ $index }}, '{{ $field }}', '{{ $color }}')"
+                                                                    data-editor-change="true">{{ $colorLabel }}
+                                                                </flux:menu.item>
+                                                            @endforeach
+                                                        </flux:menu>
+                                                    </flux:dropdown>
+                                                </flux:input.group>
+                                                <flux:error
+                                                    name="elements.{{ $index }}.settings.{{ $field }}" />
+                                            </flux:field>
+                                        @endif
+                                    @endforeach
+                                    @if ($element['settings']['shape'] !== 'line' && $element['settings']['fill_type'] === 'gradient')
+                                        <flux:select
+                                            wire:model.live="elements.{{ $index }}.settings.gradient_type"
+                                            label="{{ __('Gradient type') }}">
+                                            <flux:select.option value="linear">{{ __('Linear') }}
+                                            </flux:select.option>
+                                            <flux:select.option value="radial">{{ __('Radial') }}
+                                            </flux:select.option>
+                                        </flux:select>
+                                        @if ($element['settings']['gradient_type'] === 'linear')
+                                            <flux:input
+                                                wire:model="elements.{{ $index }}.settings.gradient_angle"
+                                                type="number" step="any" min="-360" max="360"
+                                                label="{{ __('Gradient angle (degrees)') }}" />
+                                        @else
+                                            <flux:input
+                                                wire:model="elements.{{ $index }}.settings.gradient_center_x"
+                                                type="number" step="any" min="0" max="100"
+                                                label="{{ __('Gradient center X (%)') }}" />
+                                            <flux:input
+                                                wire:model="elements.{{ $index }}.settings.gradient_center_y"
+                                                type="number" step="any" min="0" max="100"
+                                                label="{{ __('Gradient center Y (%)') }}" />
+                                        @endif
+                                    @endif
                                 </div>
                             @elseif ($element['type'] === 'icon')
                                 <flux:field>
@@ -1155,9 +1316,12 @@ new #[Title('Content editor')] class extends Component
                     <flux:button variant="outline" icon="eye" wire:click="preview">
                         {{ __('Preview') }}
                     </flux:button>
+                    <flux:button variant="outline" icon="eye" wire:click="preview(true)">
+                        {{ __('Preview with border') }}
+                    </flux:button>
                     <flux:button variant="outline" icon="eye" wire:click="openFinalView"
                         data-navigation-approved="true">
-                        {{ __('Final view') }}
+                        {{ __('Final preview') }}
                     </flux:button>
                 </div>
             </div>

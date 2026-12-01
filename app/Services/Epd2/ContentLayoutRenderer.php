@@ -79,7 +79,23 @@ final class ContentLayoutRenderer
         $height = $this->boundedInteger($element['height'] ?? 48, 1, 4000, 'element height');
         $layer = $this->painter->canvas($width, $height, true);
 
-        $this->drawElementBorder($layer, '#808080');
+        $this->drawElementBorder($layer);
+        $settings = is_array($element['settings'] ?? null) ? $element['settings'] : [];
+        $shape = $settings['shape'] ?? 'rectangle';
+        if (($element['type'] ?? null) === 'shape' && in_array($shape, ['circle', 'polygon', 'star'], true)) {
+            $strokeWidth = $shape === 'circle' ? 1 : min(
+                max(1, $this->boundedInteger($settings['stroke_width'] ?? 1, 0, 100, 'shape stroke width')),
+                $width,
+                $height,
+            );
+            $radiusX = ($width - $strokeWidth) / 2;
+            $radiusY = ($height - $strokeWidth) / 2;
+            $this->drawShapeGuide($layer, $radiusX, $radiusY, '#FF0000');
+            if ($shape === 'star') {
+                $ratio = $this->boundedNumber($settings['inner_radius_ratio'] ?? 0.45, 0.01, 0.99, 'star radius ratio');
+                $this->drawShapeGuide($layer, $radiusX * $ratio, $radiusY * $ratio, '#00FF00');
+            }
+        }
         $this->compositeElement(
             $canvas,
             $layer,
@@ -92,26 +108,43 @@ final class ContentLayoutRenderer
         );
     }
 
-    private function drawElementBorder(RasterImage $layer, string $color): void
+    private function drawShapeGuide(RasterImage $layer, float $radiusX, float $radiusY, string $color): void
+    {
+        $width = $this->guideDimension($layer->width(), $radiusX);
+        $height = $this->guideDimension($layer->height(), $radiusY);
+        $guide = $this->painter->canvas($width, $height, true);
+        $this->painter->shape($guide, 'circle', '#000000', $color, 2, [], [
+            'fill_type' => 'none',
+            'fill_color_2' => '#FFFFFF',
+            'gradient_type' => 'linear',
+            'gradient_angle' => 0.0,
+            'gradient_center_x' => 50.0,
+            'gradient_center_y' => 50.0,
+        ]);
+        $layer->insert($guide, intdiv($layer->width() - $width, 2), intdiv($layer->height() - $height, 2));
+    }
+
+    private function guideDimension(int $size, float $radius): int
+    {
+        $dimension = min($size, max(1, (int) round(2 * $radius + 2)));
+        if (($size - $dimension) % 2 !== 0) {
+            $dimension++;
+        }
+
+        return $dimension;
+    }
+
+    private function drawElementBorder(RasterImage $layer): void
     {
         $width = $layer->width();
         $height = $layer->height();
-        $left = $width > 2 ? 1 : 0;
-        $right = $width > 2 ? $width - 2 : $width - 1;
-        $top = $height > 2 ? 1 : 0;
-        $bottom = $height > 2 ? $height - 2 : $height - 1;
+        $left = min(1, $width - 1);
+        $top = min(1, $height - 1);
 
-        for ($x = $left; $x <= $right; $x += 8) {
-            $end = min($x + 3, $right);
-            $this->painter->line($layer, $x, $top, $end, $top, $color);
-            $this->painter->line($layer, $x, $bottom, $end, $bottom, $color);
-        }
-
-        for ($y = $top; $y <= $bottom; $y += 8) {
-            $end = min($y + 3, $bottom);
-            $this->painter->line($layer, $left, $y, $left, $end, $color);
-            $this->painter->line($layer, $right, $y, $right, $end, $color);
-        }
+        $this->painter->line($layer, 0, $top, $width - 1, $top, '#000000', 2);
+        $this->painter->line($layer, 0, $height - 1, $width - 1, $height - 1, '#000000', 2);
+        $this->painter->line($layer, $left, 0, $left, $height - 1, '#000000', 2);
+        $this->painter->line($layer, $width - 1, 0, $width - 1, $height - 1, '#000000', 2);
     }
 
     /**
@@ -439,21 +472,39 @@ final class ContentLayoutRenderer
     {
         $width = $layer->width();
         $height = $layer->height();
-        $fill = $this->stringValue($settings['fill_color'] ?? '#000000', 'shape fill color');
-        $stroke = $this->stringValue($settings['stroke_color'] ?? '#000000', 'shape stroke color');
-        $strokeWidth = $this->boundedInteger($settings['stroke_width'] ?? 1, 1, 100, 'shape stroke width');
-        $shape = is_string($settings['shape'] ?? null) ? $settings['shape'] : 'rectangle';
+        $strokeWidth = $this->boundedInteger($settings['stroke_width'] ?? 1, 0, 100, 'shape stroke width');
+        $stroke = $strokeWidth === 0 ? '#000000' : $this->stringValue($settings['stroke_color'] ?? '#000000', 'shape stroke color');
+        $shape = $this->stringValue($settings['shape'] ?? 'rectangle', 'shape');
+        throw_unless(in_array($shape, ['line', 'rectangle', 'circle', 'polygon', 'star'], true), RuntimeException::class, 'Invalid shape in content layout.');
 
+        $corners = in_array($shape, ['polygon', 'star'], true)
+            ? $this->boundedInteger($settings['corners'] ?? 5, 3, 100, 'shape corners') : 5;
+        $ratio = $shape === 'star'
+            ? $this->boundedNumber($settings['inner_radius_ratio'] ?? 0.45, 0.01, 0.99, 'star radius ratio') : 0.45;
         $points = in_array($shape, ['polygon', 'star'], true)
-            ? $this->polygonPoints($width, $height, $shape === 'star' ? 10 : 5, $shape === 'star')
+            ? $this->polygonPoints($width, $height, $shape === 'star' ? $corners * 2 : $corners, $shape === 'star', $ratio)
             : [];
-        $this->painter->shape($layer, $shape, $fill, $stroke, $strokeWidth, $points);
+
+        $fillType = $shape === 'line' ? 'none' : $this->stringValue($settings['fill_type'] ?? 'solid', 'shape fill type');
+        throw_unless(in_array($fillType, ['none', 'solid', 'gradient'], true), RuntimeException::class, 'Invalid shape fill type in content layout.');
+        $fill = $fillType === 'none' ? '#000000' : $this->stringValue($settings['fill_color'] ?? '#000000', 'shape fill color');
+        $gradientType = $fillType === 'gradient' ? $this->stringValue($settings['gradient_type'] ?? 'linear', 'gradient type') : 'linear';
+        throw_unless(in_array($gradientType, ['linear', 'radial'], true), RuntimeException::class, 'Invalid gradient type in content layout.');
+
+        $this->painter->shape($layer, $shape, $fill, $stroke, $strokeWidth, $points, [
+            'fill_type' => $fillType,
+            'fill_color_2' => $fillType === 'gradient' ? $this->stringValue($settings['fill_color_2'] ?? '#FFFFFF', 'second shape fill color') : '#FFFFFF',
+            'gradient_type' => $gradientType,
+            'gradient_angle' => $fillType === 'gradient' && $gradientType === 'linear' ? $this->boundedNumber($settings['gradient_angle'] ?? 0, -360, 360, 'gradient angle') : 0,
+            'gradient_center_x' => $fillType === 'gradient' && $gradientType === 'radial' ? $this->boundedNumber($settings['gradient_center_x'] ?? 50, 0, 100, 'gradient center x') : 50,
+            'gradient_center_y' => $fillType === 'gradient' && $gradientType === 'radial' ? $this->boundedNumber($settings['gradient_center_y'] ?? 50, 0, 100, 'gradient center y') : 50,
+        ]);
     }
 
     /**
      * @return array<int, int>
      */
-    private function polygonPoints(int $width, int $height, int $count, bool $star): array
+    private function polygonPoints(int $width, int $height, int $count, bool $star, float $ratio): array
     {
         $points = [];
         $centerX = ($width - 1) / 2;
@@ -463,7 +514,7 @@ final class ContentLayoutRenderer
 
         for ($index = 0; $index < $count; $index++) {
             $angle = (-M_PI / 2) + (($index * 2 * M_PI) / $count);
-            $radiusFactor = $star && $index % 2 === 1 ? 0.45 : 1.0;
+            $radiusFactor = $star && $index % 2 === 1 ? $ratio : 1.0;
             $points[] = (int) round($centerX + (cos($angle) * $radiusX * $radiusFactor));
             $points[] = (int) round($centerY + (sin($angle) * $radiusY * $radiusFactor));
         }

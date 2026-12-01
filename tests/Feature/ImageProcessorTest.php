@@ -85,6 +85,24 @@ test('raster lines handle reversed endpoints and logical colors reject invalid v
         ->toThrow(InvalidArgumentException::class, 'Color must be a supported logical color or a six-digit HEX value.');
 });
 
+test('raster shapes default to a solid fill when options are omitted', function (): void {
+    $painter = resolve(RasterPainter::class);
+    $image = $painter->canvas(21, 21, false);
+
+    $painter->shape($image, 'rectangle', 'red', 'black', 2, []);
+
+    expect($image->rgb(10, 10))->toBe(0xFF0000)
+        ->and($image->rgb(10, 0))->toBe(0x000000);
+});
+
+test('raster shapes reject unknown shape types', function (): void {
+    $painter = resolve(RasterPainter::class);
+    $image = $painter->canvas(21, 21, false);
+
+    expect(fn () => $painter->shape($image, 'unknown', 'red', 'black', 2, []))
+        ->toThrow(RuntimeException::class, 'Invalid raster shape.');
+});
+
 test('scaled bitmap text preserves the legacy example display pixels', function (): void {
     $image = resolve(RasterPainter::class)->bitmapText('Hello', 'black');
 

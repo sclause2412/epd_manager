@@ -7,7 +7,6 @@ namespace App\Services\Epd2;
 use App\Support\LogicalColors;
 use Intervention\Image\Alignment;
 use Intervention\Image\Format;
-use Intervention\Image\Geometry\Factories\EllipseFactory;
 use Intervention\Image\Geometry\Factories\PolygonFactory;
 use Intervention\Image\Geometry\Factories\RectangleFactory;
 use Intervention\Image\Interfaces\FontProcessorInterface;
@@ -100,44 +99,30 @@ final class InterventionRasterPainter implements RasterPainter
         }
     }
 
-    public function shape(RasterImage $image, string $shape, string $fill, string $stroke, int $strokeWidth, array $points): void
+    /**
+     * @param  array<int, int>  $points
+     * @param  array{}|array{fill_type: string, fill_color_2: string, gradient_type: string, gradient_angle: float, gradient_center_x: float, gradient_center_y: float}  $options
+     */
+    public function shape(RasterImage $image, string $shape, string $fill, string $stroke, int $strokeWidth, array $points, array $options = []): void
     {
-        $canvas = $this->image($image);
         $fill = LogicalColors::toHex($fill);
         $stroke = LogicalColors::toHex($stroke);
-        $width = $image->width();
-        $height = $image->height();
 
         if ($shape === 'line') {
-            $this->line($image, 0, 0, $width - 1, $height - 1, $stroke, $strokeWidth);
+            if ($strokeWidth > 0) {
+                $this->boundedShapeLine($image, $stroke, $strokeWidth);
+            }
 
             return;
         }
 
-        if ($shape === 'circle') {
-            $canvas->drawEllipse(function (EllipseFactory $ellipse) use ($width, $height, $fill): void {
-                $ellipse->at(intdiv($width, 2), intdiv($height, 2))->size($width, $height)->background($fill);
-            });
-            $this->ellipseOutline($canvas, $width, $height, $stroke);
-
-            return;
+        if ($options === []) {
+            $options = [
+                'fill_type' => 'solid', 'fill_color_2' => '#FFFFFF', 'gradient_type' => 'linear',
+                'gradient_angle' => 0.0, 'gradient_center_x' => 50.0, 'gradient_center_y' => 50.0,
+            ];
         }
-
-        if (in_array($shape, ['polygon', 'star'], true)) {
-            $canvas->drawPolygon(function (PolygonFactory $polygon) use ($points, $fill, $stroke, $strokeWidth): void {
-                foreach (array_chunk($points, 2) as $point) {
-                    throw_if(count($point) !== 2, RuntimeException::class, 'Invalid raster polygon.');
-                    $polygon->point($point[0], $point[1]);
-                }
-                $polygon->background($fill)->border($stroke, $strokeWidth);
-            });
-
-            return;
-        }
-
-        $canvas->drawRectangle(function (RectangleFactory $rectangle) use ($width, $height, $fill, $stroke, $strokeWidth): void {
-            $rectangle->at(0, 0)->size($width - 1, $height - 1)->background($fill)->border($stroke, $strokeWidth);
-        });
+        $this->styledShape($image, $shape, $fill, $stroke, $strokeWidth, $points, $options);
     }
 
     public function text(RasterImage $image, string $text, int $x, int $baseline, string $fontPath, int $fontSize, string $color): void
@@ -174,6 +159,257 @@ final class InterventionRasterPainter implements RasterPainter
         ];
     }
 
+    private function boundedShapeLine(RasterImage $image, string $color, int $width): void
+    {
+        $width = min($width, $image->width(), $image->height());
+        $inset = ($width - 1) / 2;
+        $this->roundSegment($image, $inset, $inset, $image->width() - 1 - $inset, $image->height() - 1 - $inset, $color, $width);
+    }
+
+    private function roundSegment(RasterImage $image, float $x1, float $y1, float $x2, float $y2, string $color, int $width): void
+    {
+        if ($width === 1) {
+            $this->line($image, (int) round($x1), (int) round($y1), (int) round($x2), (int) round($y2), $color);
+
+            return;
+        }
+
+        $canvas = $this->image($image);
+        $radius = $width / 2;
+        $length = hypot($x2 - $x1, $y2 - $y1);
+        $vertices = [];
+        if ($length > 0) {
+            $normalX = -($y2 - $y1) / $length * $radius;
+            $normalY = ($x2 - $x1) / $length * $radius;
+            $vertices = [
+                [$x1 + $normalX, $y1 + $normalY],
+                [$x2 + $normalX, $y2 + $normalY],
+                [$x2 - $normalX, $y2 - $normalY],
+                [$x1 - $normalX, $y1 - $normalY],
+            ];
+        }
+
+        $top = max(0, (int) ceil(min($y1, $y2) - $radius));
+        $bottom = min($image->height() - 1, (int) floor(max($y1, $y2) + $radius));
+        for ($y = $top; $y <= $bottom; $y++) {
+            $intersections = [];
+            foreach ([[$x1, $y1], [$x2, $y2]] as [$centerX, $centerY]) {
+                if (abs($y - $centerY) < $radius) {
+                    $halfSpan = sqrt($radius ** 2 - ($y - $centerY) ** 2);
+                    $intersections[] = $centerX - $halfSpan;
+                    $intersections[] = $centerX + $halfSpan;
+                }
+            }
+            foreach ($vertices as $index => [$ax, $ay]) {
+                [$bx, $by] = $vertices[($index + 1) % 4];
+                if ($y < min($ay, $by) || $y > max($ay, $by)) {
+                    continue;
+                }
+                if ($ay === $by) {
+                    $intersections[] = $ax;
+                    $intersections[] = $bx;
+                } else {
+                    $intersections[] = $ax + ($y - $ay) * ($bx - $ax) / ($by - $ay);
+                }
+            }
+            if ($intersections === []) {
+                continue;
+            }
+            $left = max(0, (int) ceil(min($intersections) + 0.000001));
+            $right = min($image->width() - 1, (int) floor(max($intersections) - 0.000001));
+            if ($left <= $right) {
+                $canvas->drawRectangle(function (RectangleFactory $rectangle) use ($left, $right, $y, $color): void {
+                    $rectangle->at($left, $y)->size($right - $left, 0)->background($color);
+                });
+            }
+        }
+    }
+
+    /**
+     * @param  array<int, int>  $points
+     * @param  array{fill_type: string, fill_color_2: string, gradient_type: string, gradient_angle: float, gradient_center_x: float, gradient_center_y: float}  $options
+     */
+    private function paintPolygon(RasterImage $image, array $points, string $fill, string $stroke, int $strokeWidth, array $options): void
+    {
+        $mask = $this->canvas($image->width(), $image->height(), false);
+        $border = $this->canvas($image->width(), $image->height(), false);
+        $strokeWidth = min($strokeWidth, $image->width(), $image->height());
+        $inset = max(0, ($strokeWidth - 1) / 2);
+        $vertices = [];
+        foreach (array_chunk($points, 2) as $point) {
+            throw_if(count($point) !== 2, RuntimeException::class, 'Invalid raster polygon.');
+            $vertices[] = [
+                $image->width() > 1 ? $inset + $point[0] * ($image->width() - 1 - 2 * $inset) / ($image->width() - 1) : 0.0,
+                $image->height() > 1 ? $inset + $point[1] * ($image->height() - 1 - 2 * $inset) / ($image->height() - 1) : 0.0,
+            ];
+        }
+        $this->image($mask)->drawPolygon(function (PolygonFactory $polygon) use ($vertices): void {
+            foreach ($vertices as [$x, $y]) {
+                $polygon->point((int) round($x), (int) round($y));
+            }
+            $polygon->background('#000000');
+        });
+        $count = count($vertices);
+        if ($strokeWidth > 0) {
+            foreach ($vertices as $index => [$x, $y]) {
+                [$nextX, $nextY] = $vertices[($index + 1) % $count];
+                $this->roundSegment($border, $x, $y, $nextX, $nextY, '#000000', $strokeWidth);
+            }
+        }
+        $this->paintMaskedShape($image, $mask, $border, $fill, $stroke, $options);
+    }
+
+    /**
+     * @param  array{fill_type: string, fill_color_2: string, gradient_type: string, gradient_angle: float, gradient_center_x: float, gradient_center_y: float}  $options
+     */
+    private function paintEllipse(RasterImage $image, string $fill, string $stroke, int $strokeWidth, array $options): void
+    {
+        $mask = $this->canvas($image->width(), $image->height(), false);
+        $border = $this->canvas($image->width(), $image->height(), false);
+        $maskCanvas = $this->image($mask);
+        $borderCanvas = $this->image($border);
+        for ($y = 0; $y < $image->height(); $y++) {
+            $outer = $this->ellipseSpan($image->width(), $image->height(), $y, 0);
+            if ($outer === null) {
+                continue;
+            }
+            $maskCanvas->drawRectangle(function (RectangleFactory $rectangle) use ($outer, $y): void {
+                $rectangle->at($outer[0], $y)->size($outer[1] - $outer[0], 0)->background('#000000');
+            });
+            if ($strokeWidth === 0) {
+                continue;
+            }
+            $borderCanvas->drawRectangle(function (RectangleFactory $rectangle) use ($outer, $y): void {
+                $rectangle->at($outer[0], $y)->size($outer[1] - $outer[0], 0)->background('#000000');
+            });
+            $inner = $this->ellipseSpan($image->width(), $image->height(), $y, $strokeWidth);
+            if ($inner !== null) {
+                $borderCanvas->drawRectangle(function (RectangleFactory $rectangle) use ($inner, $y): void {
+                    $rectangle->at($inner[0], $y)->size($inner[1] - $inner[0], 0)->background('#FFFFFF');
+                });
+            }
+        }
+        $this->paintMaskedShape($image, $mask, $border, $fill, $stroke, $options);
+    }
+
+    /** @return array{int, int}|null */
+    private function ellipseSpan(int $width, int $height, int $y, int $inset): ?array
+    {
+        $radiusX = $width / 2 - $inset;
+        $radiusY = $height / 2 - $inset;
+        $offsetY = $y + 0.5 - $height / 2;
+        if ($radiusX <= 0 || $radiusY <= 0 || abs($offsetY) > $radiusY) {
+            return null;
+        }
+        $halfSpan = $radiusX * sqrt(max(0, 1 - ($offsetY / $radiusY) ** 2));
+        $left = max(0, (int) ceil($width / 2 - $halfSpan - 0.5));
+        $right = min($width - 1, (int) floor($width / 2 + $halfSpan - 0.5));
+
+        return $left <= $right ? [$left, $right] : null;
+    }
+
+    /**
+     * @param  array{fill_type: string, fill_color_2: string, gradient_type: string, gradient_angle: float, gradient_center_x: float, gradient_center_y: float}  $options
+     */
+    private function paintMaskedShape(RasterImage $image, RasterImage $mask, RasterImage $border, string $fill, string $stroke, array $options): void
+    {
+        $canvas = $this->image($image);
+        $gradient = $options['fill_type'] === 'gradient' ? $this->gradient($image->width(), $image->height(), $fill, $options) : null;
+        for ($y = 0; $y < $image->height(); $y++) {
+            $runColor = null;
+            $runStart = 0;
+            for ($x = 0; $x <= $image->width(); $x++) {
+                $color = null;
+                if ($x < $image->width()) {
+                    if ($border->rgb($x, $y) === 0) {
+                        $color = $stroke;
+                    } elseif ($mask->rgb($x, $y) === 0) {
+                        if ($gradient !== null) {
+                            $color = $this->gradientColor($x, $y, $gradient);
+                        } elseif ($options['fill_type'] === 'solid') {
+                            $color = $fill;
+                        }
+                    }
+                }
+                if ($color !== $runColor) {
+                    if ($runColor !== null) {
+                        $canvas->drawRectangle(function (RectangleFactory $rectangle) use ($runStart, $x, $y, $runColor): void {
+                            $rectangle->at($runStart, $y)->size($x - $runStart - 1, 0)->background($runColor);
+                        });
+                    }
+                    $runStart = $x;
+                    $runColor = $color;
+                }
+            }
+        }
+    }
+
+    /**
+     * @param  array{fill_color_2: string, gradient_type: string, gradient_angle: float, gradient_center_x: float, gradient_center_y: float}  $options
+     * @return array{start: array{int, int, int}, end: array{int, int, int}, radial: bool, dx: float, dy: float, minimum: float, extent: float, center_x: float, center_y: float, radius: float}
+     */
+    private function gradient(int $width, int $height, string $fill, array $options): array
+    {
+        $angle = deg2rad($options['gradient_angle']);
+        $dx = cos($angle);
+        $dy = sin($angle);
+        $corners = [0.0, ($width - 1) * $dx, ($height - 1) * $dy, ($width - 1) * $dx + ($height - 1) * $dy];
+        $centerX = ($width - 1) * $options['gradient_center_x'] / 100;
+        $centerY = ($height - 1) * $options['gradient_center_y'] / 100;
+
+        return [
+            'start' => LogicalColors::toRgb($fill),
+            'end' => LogicalColors::toRgb($options['fill_color_2']),
+            'radial' => $options['gradient_type'] === 'radial',
+            'dx' => $dx, 'dy' => $dy, 'minimum' => min($corners), 'extent' => max($corners) - min($corners),
+            'center_x' => $centerX, 'center_y' => $centerY,
+            'radius' => max(hypot($centerX, $centerY), hypot($width - 1 - $centerX, $centerY), hypot($centerX, $height - 1 - $centerY), hypot($width - 1 - $centerX, $height - 1 - $centerY)),
+        ];
+    }
+
+    /**
+     * @param  array{start: array{int, int, int}, end: array{int, int, int}, radial: bool, dx: float, dy: float, minimum: float, extent: float, center_x: float, center_y: float, radius: float}  $gradient
+     */
+    private function gradientColor(int $x, int $y, array $gradient): string
+    {
+        $amount = $gradient['radial']
+            ? ($gradient['radius'] > 0 ? hypot($x - $gradient['center_x'], $y - $gradient['center_y']) / $gradient['radius'] : 0)
+            : ($gradient['extent'] > 0 ? ($x * $gradient['dx'] + $y * $gradient['dy'] - $gradient['minimum']) / $gradient['extent'] : 0);
+
+        return sprintf('#%02X%02X%02X',
+            (int) round($gradient['start'][0] + ($gradient['end'][0] - $gradient['start'][0]) * $amount),
+            (int) round($gradient['start'][1] + ($gradient['end'][1] - $gradient['start'][1]) * $amount),
+            (int) round($gradient['start'][2] + ($gradient['end'][2] - $gradient['start'][2]) * $amount),
+        );
+    }
+
+    /**
+     * @param  array<int, int>  $points
+     * @param  array{fill_type: string, fill_color_2: string, gradient_type: string, gradient_angle: float, gradient_center_x: float, gradient_center_y: float}  $options
+     */
+    private function styledShape(RasterImage $image, string $shape, string $fill, string $stroke, int $strokeWidth, array $points, array $options): void
+    {
+        $width = $image->width();
+        $height = $image->height();
+
+        if ($shape === 'circle') {
+            $this->paintEllipse($image, $fill, $stroke, $strokeWidth, $options);
+
+            return;
+        }
+
+        if (in_array($shape, ['rectangle', 'polygon', 'star'], true)) {
+            if ($shape === 'rectangle') {
+                $points = [0, 0, $width - 1, 0, $width - 1, $height - 1, 0, $height - 1];
+            }
+            $this->paintPolygon($image, $points, $fill, $stroke, $strokeWidth, $options);
+
+            return;
+        }
+
+        throw new RuntimeException('Invalid raster shape.');
+    }
+
     private function font(string $path, int $size): Font
     {
         $font = new Font;
@@ -187,36 +423,6 @@ final class InterventionRasterPainter implements RasterPainter
     private function fontProcessor(): FontProcessorInterface
     {
         return $this->fontProcessor ??= $this->images->createImage(1, 1)->driver()->fontProcessor();
-    }
-
-    private function ellipseOutline(ImageInterface $canvas, int $width, int $height, string $color): void
-    {
-        $centerX = intdiv($width, 2);
-        $centerY = intdiv($height, 2);
-        $x = $centerX;
-        $y = 0;
-        $aSquared = $centerX * $centerX;
-        $bSquared = $centerY * $centerY;
-        $error = $centerX * $bSquared;
-
-        do {
-            foreach ([[$centerX + $x, $centerY + $y], [$centerX - $x, $centerY + $y], [$centerX + $x, $centerY - $y], [$centerX - $x, $centerY - $y]] as [$px, $py]) {
-                if ($px >= 0 && $px < $width && $py >= 0 && $py < $height) {
-                    $canvas->drawPixel($px, $py, $color);
-                }
-            }
-            if ($x === 0) {
-                break;
-            }
-            if ($error > 0) {
-                $y++;
-                $error -= 2 * $aSquared * $y;
-            }
-            if ($error <= 0) {
-                $x--;
-                $error += 2 * $bSquared * $x;
-            }
-        } while (true);
     }
 
     private function image(RasterImage $image): ImageInterface

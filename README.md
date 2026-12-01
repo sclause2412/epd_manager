@@ -112,6 +112,23 @@ Content previews and the example display API use the project-owned
 `RasterPainter` and `RasterImage` contracts, implemented with Intervention
 Image and its GD driver. GD with FreeType support is required for the current
 implementation; rendering backends can be replaced behind these contracts.
+In the layout editor, Preview renders without element borders; Preview with
+border adds solid black 2-pixel element bounds. Circles, polygons, and stars
+also show a red 2-pixel circumellipse; stars show their inner-radius ellipse in
+green. These guides are limited to bordered previews and do not appear in final
+output. For non-square elements the guides are ellipses.
+
+Shape elements support lines, rectangles, ellipses, regular polygons and stars.
+Their outlines have configurable colors and widths; closed shapes can be
+unfilled, solid, or filled with a two-color linear or radial gradient. An
+outline width of zero removes the outline (and makes a line invisible).
+Linear gradients use an angle (0 degrees runs left to right); radial gradients use a
+center specified as percentages of the element dimensions. Polygon corners,
+star points, and the star's inner-to-outer radius ratio are configurable. Colors
+accept six-digit HEX values and the supported logical colors.
+Shape lines have round caps and joins, with a radius of half the stroke width.
+Strokes fit within the element bounds; if necessary, their width is limited by
+the smaller element dimension.
 
 Lucide icon elements use the font and catalog from the `lucide-static` npm
 package and render offline with FreeType antialiasing. Choose an icon name from
