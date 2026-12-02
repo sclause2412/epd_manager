@@ -18,5 +18,9 @@ interface RasterImage
 
     public function resizeNearest(int $width, int $height): void;
 
+    public function resize(int $width, int $height): void;
+
+    public function crop(int $width, int $height, int $x, int $y): void;
+
     public function png(): string;
 }

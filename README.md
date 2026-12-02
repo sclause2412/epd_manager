@@ -130,6 +130,22 @@ Shape lines have round caps and joins, with a radius of half the stroke width.
 Strokes fit within the element bounds; if necessary, their width is limited by
 the smaller element dimension.
 
+Image elements accept an upload or a direct public HTTP(S) image URL. Choose
+fill, contain, cover, or none, and set alignment for all modes except fill.
+Uploads are stored privately for their content; content copies receive independent
+files. External images are cached for 60 minutes and use the last successful image
+with a warning if a refresh fails. Missing images have a placeholder and warning
+in the editor preview, but are omitted from the final rendering. Selecting a file
+uploads it to the draft; save the layout to apply it. Delete removes the image from
+the draft, and saving applies that removal. Unused
+files remain available for administrator cleanup. Animated images are rejected.
+
+The default image input limit is 10 MiB and the decoded-pixel limit is 40 million;
+set `IMAGE_MAX_BYTES` and `IMAGE_MAX_PIXELS` to change them. Embedded color
+profiles are ignored and removed, not converted; adjust uploaded images beforehand
+if needed. External images are used with the colors supplied by their source.
+Fetching external images requires PHP cURL.
+
 Lucide icon elements use the font and catalog from the `lucide-static` npm
 package and render offline with FreeType antialiasing. Choose an icon name from
 [Lucide](https://lucide.dev/icons/), a size in pixels, color, and alignment

@@ -2,14 +2,101 @@
 
 declare(strict_types=1);
 
+use App\Services\Epd2\ContentImages;
 use App\Services\Epd2\ContentLayoutRenderer;
 use App\Services\Epd2\InterventionRasterPainter;
 use App\Services\Epd2\LucideFont;
 use App\Services\Epd2\RasterImage;
 use App\Services\Epd2\RasterPainter;
 use Illuminate\Support\Facades\File;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Intervention\Image\Interfaces\ImageManagerInterface;
+
+test('image display modes render and align the image inside its element', function (string $mode, string $horizontal, string $vertical, string $topLeft, string $bottomRight): void {
+    Storage::fake('local');
+    $painter = resolve(RasterPainter::class);
+    $source = $painter->canvas(20, 10, true);
+    $left = $painter->canvas(10, 10, true);
+    $right = $painter->canvas(10, 10, true);
+    $painter->shape($left, 'rectangle', '#FF0000', '#FF0000', 0, []);
+    $painter->shape($right, 'rectangle', '#0000FF', '#0000FF', 0, []);
+    $source->insert($left, 0, 0);
+    $source->insert($right, 10, 0);
+    $png = $source->png();
+    $path = resolve(ContentImages::class)->store('test-content', $png);
+
+    $output = resolve(ContentLayoutRenderer::class)->render([[
+        'type' => 'image', 'width' => 20, 'height' => 20,
+        'settings' => ['asset' => $path, 'mode' => $mode],
+        'style' => ['align' => $horizontal, 'vertical_align' => $vertical],
+    ]], 20, 20, contentId: 'test-content');
+    $image = resolve(ImageManagerInterface::class)->decodeBinary($output);
+
+    expect($image->colorAt(1, 1)->toHex())->toBe($topLeft)
+        ->and($image->colorAt(18, 18)->toHex())->toBe($bottomRight);
+})->with([
+    'fill' => ['fill', 'right', 'bottom', 'ff0000', '0000ff'],
+    'contain top' => ['contain', 'left', 'top', 'ff0000', 'ffffff'],
+    'contain bottom' => ['contain', 'right', 'bottom', 'ffffff', '0000ff'],
+    'cover left' => ['cover', 'left', 'top', 'ff0000', 'ff0000'],
+    'cover right' => ['cover', 'right', 'bottom', '0000ff', '0000ff'],
+    'none bottom' => ['none', 'left', 'bottom', 'ffffff', '0000ff'],
+    'contain centered' => ['contain', 'center', 'middle', 'ffffff', 'ffffff'],
+]);
+
+test('unreadable uploaded images produce a warning and an editor placeholder', function (?string $contentId, string $warning): void {
+    Storage::fake('local');
+    Log::spy();
+    $renderer = resolve(ContentLayoutRenderer::class);
+    $element = ['type' => 'image', 'width' => 20, 'height' => 20, 'settings' => ['asset' => 'invalid.png']];
+
+    $png = $renderer->render([$element], 20, 20, contentId: $contentId, showMissingImagePlaceholders: true);
+
+    expect($renderer->hasMissingImages())->toBeTrue()
+        ->and($renderer->imageWarnings())->toBe([$warning])
+        ->and(resolve(ImageManagerInterface::class)->decodeBinary($png)->colorAt(5, 6)->toHex())->not->toBe('ffffff');
+    Log::shouldHaveReceived('warning')->once();
+})->with([
+    'invalid path' => ['test-content', 'Invalid content image path.'],
+    'missing context' => [null, 'The content image context is missing.'],
+]);
+
+test('invalid image source and display mode are rejected', function (): void {
+    Storage::fake('local');
+    $path = resolve(ContentImages::class)->store('test-content', resolve(RasterPainter::class)->canvas(4, 4, false)->png());
+    $renderer = resolve(ContentLayoutRenderer::class);
+
+    expect(fn () => $renderer->render([['type' => 'image', 'settings' => ['source_type' => 'unknown']]], 20, 20))
+        ->toThrow(RuntimeException::class, 'Invalid image source.')
+        ->and(fn () => $renderer->render([['type' => 'image', 'settings' => ['asset' => $path, 'mode' => 'unknown']]], 20, 20, contentId: 'test-content'))
+        ->toThrow(RuntimeException::class, 'Invalid image display mode.');
+});
+
+test('none crops oversized images according to alignment without affecting other elements', function (): void {
+    Storage::fake('local');
+    $painter = resolve(RasterPainter::class);
+    $source = $painter->canvas(20, 10, true);
+    $left = $painter->canvas(10, 10, true);
+    $right = $painter->canvas(10, 10, true);
+    $painter->shape($left, 'rectangle', '#FF0000', '#FF0000', 0, []);
+    $painter->shape($right, 'rectangle', '#0000FF', '#0000FF', 0, []);
+    $source->insert($left, 0, 0);
+    $source->insert($right, 10, 0);
+    $path = resolve(ContentImages::class)->store('test-content', $source->png());
+
+    $output = resolve(ContentLayoutRenderer::class)->render([[
+        'type' => 'image', 'x' => 5, 'y' => 0, 'width' => 10, 'height' => 20,
+        'settings' => ['asset' => $path, 'mode' => 'none'],
+        'style' => ['align' => 'right', 'vertical_align' => 'bottom'],
+    ]], 20, 20, contentId: 'test-content');
+    $image = resolve(ImageManagerInterface::class)->decodeBinary($output);
+
+    expect($image->colorAt(6, 18)->toHex())->toBe('0000ff')
+        ->and($image->colorAt(6, 1)->toHex())->toBe('ffffff')
+        ->and($image->colorAt(4, 18)->toHex())->toBe('ffffff');
+});
 
 test('element bounds are solid black and two pixels wide only when requested', function (int $width, int $height): void {
     $renderer = resolve(ContentLayoutRenderer::class);
@@ -157,6 +244,8 @@ test('content previews use the bound raster painter', function (): void {
     {
         public int $shapes = 0;
 
+        public int $inspections = 0;
+
         public function __construct(private readonly RasterPainter $delegate) {}
 
         public function canvas(int $width, int $height, bool $transparent): RasterImage
@@ -167,6 +256,23 @@ test('content previews use the bound raster painter', function (): void {
         public function readPng(string $path): RasterImage
         {
             return $this->delegate->readPng($path);
+        }
+
+        public function readBinary(string $bytes): RasterImage
+        {
+            return $this->delegate->readBinary($bytes);
+        }
+
+        public function inspectImage(string $bytes): array
+        {
+            $this->inspections++;
+
+            return $this->delegate->inspectImage($bytes);
+        }
+
+        public function normalizeImage(string $bytes, int $width, int $height): string
+        {
+            return $this->delegate->normalizeImage($bytes, $width, $height);
         }
 
         public function icon(string $character, int $size, string $color): RasterImage
@@ -212,6 +318,8 @@ test('content previews use the bound raster painter', function (): void {
 
     expect($painter->shapes)->toBe(1);
     expect($image->colorAt(5, 5)->toHex())->toBe('ff0000');
+    resolve(ContentImages::class)->normalize($png, 10, 10);
+    expect($painter->inspections)->toBe(1);
 });
 
 test('shapes render transparent, solid and linear gradient fills over existing content', function (): void {

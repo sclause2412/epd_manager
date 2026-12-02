@@ -110,6 +110,22 @@ final class InterventionRasterImage implements RasterImage
         $this->bitmap = null;
     }
 
+    public function resize(int $width, int $height): void
+    {
+        $this->image->resize($width, $height);
+        $this->width = $this->image->width();
+        $this->height = $this->image->height();
+        $this->bitmap = null;
+    }
+
+    public function crop(int $width, int $height, int $x, int $y): void
+    {
+        $this->image->crop($width, $height, $x, $y);
+        $this->width = $this->image->width();
+        $this->height = $this->image->height();
+        $this->bitmap = null;
+    }
+
     public function png(): string
     {
         return (string) $this->image->encodeUsingFormat(Format::PNG);

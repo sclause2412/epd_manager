@@ -7,6 +7,7 @@ namespace App\Services\Epd2;
 use App\Support\ContentDimensionValidator;
 use App\Support\LogicalColors;
 use Carbon\CarbonImmutable;
+use Illuminate\Support\Facades\Log;
 use RuntimeException;
 
 final class ContentLayoutRenderer
@@ -23,7 +24,27 @@ final class ContentLayoutRenderer
         'bottom-right' => [1.0, 1.0],
     ];
 
-    public function __construct(private readonly RasterPainter $painter) {}
+    /** @var list<string> */
+    private array $imageWarnings = [];
+
+    private bool $missingImages = false;
+
+    public function __construct(
+        private readonly RasterPainter $painter,
+        private readonly ContentImages $contentImages,
+        private readonly ExternalImages $externalImages,
+    ) {}
+
+    /** @return list<string> */
+    public function imageWarnings(): array
+    {
+        return $this->imageWarnings;
+    }
+
+    public function hasMissingImages(): bool
+    {
+        return $this->missingImages;
+    }
 
     /**
      * @param  array<int, mixed>  $elements
@@ -35,7 +56,11 @@ final class ContentLayoutRenderer
         int $rotation = 0,
         bool $showElementBounds = false,
         string $language = 'en',
+        ?string $contentId = null,
+        bool $showMissingImagePlaceholders = false,
     ): string {
+        $this->imageWarnings = [];
+        $this->missingImages = false;
         ContentDimensionValidator::validateBaseDimensions($width, $height);
         throw_unless(in_array($rotation, [0, 90, 180, 270], true), RuntimeException::class, 'Invalid content rotation.');
 
@@ -49,7 +74,7 @@ final class ContentLayoutRenderer
                 continue;
             }
 
-            $this->renderElement($canvas, $element, $renderedAt, $language);
+            $this->renderElement($canvas, $element, $renderedAt, $language, $contentId, $width, $height, $showMissingImagePlaceholders);
         }
 
         if ($showElementBounds) {
@@ -150,7 +175,7 @@ final class ContentLayoutRenderer
     /**
      * @param  array<array-key, mixed>  $element
      */
-    private function renderElement(RasterImage $canvas, array $element, CarbonImmutable $renderedAt, string $language): void
+    private function renderElement(RasterImage $canvas, array $element, CarbonImmutable $renderedAt, string $language, ?string $contentId, int $contentWidth, int $contentHeight, bool $showMissingImagePlaceholders): void
     {
         $elementWidth = $this->boundedInteger($element['width'] ?? 160, 1, 4000, 'element width');
         $elementHeight = $this->boundedInteger($element['height'] ?? 48, 1, 4000, 'element height');
@@ -163,6 +188,8 @@ final class ContentLayoutRenderer
             $this->drawShape($layer, $settings);
         } elseif ($type === 'icon') {
             $this->drawIcon($layer, $settings, $style);
+        } elseif ($type === 'image') {
+            $this->drawImage($layer, $settings, $style, $contentId, $contentWidth, $contentHeight, $showMissingImagePlaceholders);
         } else {
             $this->drawText($layer, $this->elementText($type, $settings, $renderedAt, $language), $style);
         }
@@ -176,6 +203,81 @@ final class ContentLayoutRenderer
             is_string($element['anchor'] ?? null) ? $element['anchor'] : 'top-left',
             $this->boundedNumber($element['rotation'] ?? 0, -3600, 3600, 'element rotation'),
         );
+    }
+
+    /**
+     * @param  array<array-key, mixed>  $settings
+     * @param  array<array-key, mixed>  $style
+     */
+    private function drawImage(RasterImage $layer, array $settings, array $style, ?string $contentId, int $contentWidth, int $contentHeight, bool $showMissingImagePlaceholders): void
+    {
+        $source = $settings['source_type'] ?? 'upload';
+        $bytes = null;
+        if ($source === 'url' && is_string($settings['url'] ?? null) && $settings['url'] !== '') {
+            $result = $this->externalImages->get($settings['url'], $contentWidth, $contentHeight);
+            $bytes = $result['image'];
+            if ($result['warning'] !== null) {
+                $this->imageWarnings[] = $result['warning'];
+            }
+        } elseif ($source === 'upload' && is_string($settings['asset'] ?? null) && $settings['asset'] !== '') {
+            try {
+                throw_unless(is_string($contentId), RuntimeException::class, 'The content image context is missing.');
+                $bytes = $this->contentImages->read($contentId, $settings['asset']);
+            } catch (RuntimeException $exception) {
+                Log::warning('Content image could not be read.', ['reason' => $exception->getMessage()]);
+                $this->imageWarnings[] = $exception->getMessage();
+            }
+        } elseif (in_array($source, ['url', 'upload'], true)) {
+            $this->imageWarnings[] = (string) __('No image source has been selected.');
+        } else {
+            throw new RuntimeException('Invalid image source.');
+        }
+        if ($bytes === null) {
+            $this->missingImages = true;
+            if ($showMissingImagePlaceholders) {
+                $this->painter->shape($layer, 'rectangle', '#EEEEEE', '#777777', 1, []);
+                $this->painter->line($layer, 0, 0, $layer->width() - 1, $layer->height() - 1, '#777777');
+                $this->painter->line($layer, $layer->width() - 1, 0, 0, $layer->height() - 1, '#777777');
+            }
+
+            return;
+        }
+
+        $image = $this->painter->readBinary($bytes);
+        $width = $layer->width();
+        $height = $layer->height();
+        $mode = $settings['mode'] ?? 'contain';
+        $horizontal = match ($style['align'] ?? 'left') {
+            'center' => 0.5,
+            'right' => 1.0,
+            default => 0.0,
+        };
+        $vertical = match ($style['vertical_align'] ?? 'top') {
+            'middle' => 0.5,
+            'bottom' => 1.0,
+            default => 0.0,
+        };
+        if ($mode === 'fill') {
+            $image->resize($width, $height);
+        } elseif ($mode === 'cover' || $mode === 'crop') {
+            $cropWidth = min($image->width(), max(1, (int) round($image->height() * $width / $height)));
+            $cropHeight = min($image->height(), max(1, (int) round($image->width() * $height / $width)));
+            $image->crop($cropWidth, $cropHeight, (int) round(($image->width() - $cropWidth) * $horizontal), (int) round(($image->height() - $cropHeight) * $vertical));
+            $image->resize($width, $height);
+        } elseif ($mode === 'contain' || $mode === 'fit') {
+            $factor = min($width / $image->width(), $height / $image->height());
+            $image->resize(max(1, (int) round($image->width() * $factor)), max(1, (int) round($image->height() * $factor)));
+        } elseif ($mode !== 'none') {
+            throw new RuntimeException('Invalid image display mode.');
+        }
+        $x = (int) round(($width - $image->width()) * $horizontal);
+        $y = (int) round(($height - $image->height()) * $vertical);
+        if ($x < 0 || $y < 0) {
+            $image->crop(min($width, $image->width()), min($height, $image->height()), max(0, -$x), max(0, -$y));
+            $x = max(0, $x);
+            $y = max(0, $y);
+        }
+        $layer->insert($image, $x, $y);
     }
 
     /**
@@ -423,7 +525,6 @@ final class ContentLayoutRenderer
             'news' => $this->stringValue($settings['source'] ?? 'News', 'news source'),
             'weather' => $this->stringValue($settings['location'] ?? 'Weather', 'weather location'),
             'calendar' => $this->stringValue($settings['source'] ?? 'Calendar', 'calendar source'),
-            'image' => 'Image',
             'qr', 'barcode' => $this->stringValue($settings['value'] ?? '', 'code value'),
             'chart' => $this->stringValue($settings['chart_type'] ?? 'Chart', 'chart type'),
             default => ucfirst($type),

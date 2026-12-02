@@ -49,7 +49,27 @@ new #[Title('Final view')] class extends Component
     public bool $canEdit = false;
 
     #[Locked]
+    public bool $missingImages = false;
+
+    #[Locked]
     public string $imageToken = '';
+
+    #[Locked]
+    public ?string $editorPreviewToken = null;
+
+    #[Locked]
+    public ?string $editorPreviewSignature = null;
+
+    #[Locked]
+    public bool $editorPreviewMissingImages = false;
+
+    /** @var list<string> */
+    #[Locked]
+    public array $editorPreviewWarnings = [];
+
+    /** @var array<int, string> */
+    #[Locked]
+    public array $imageChangeNotices = [];
 
     public function mount(Content $content, ContentLayoutRenderer $renderer, PreviewImageStore $previewImages): void
     {
@@ -68,6 +88,21 @@ new #[Title('Final view')] class extends Component
             $this->elements = $this->normalizeElements($draft['elements']);
             $this->newContentName = $draft['newContentName'];
             $this->loadedVersion = $draft['loadedVersion'];
+            $this->editorPreviewToken = is_string($draft['editorPreviewToken'] ?? null) ? $draft['editorPreviewToken'] : null;
+            $this->editorPreviewSignature = is_string($draft['editorPreviewSignature'] ?? null) ? $draft['editorPreviewSignature'] : null;
+            $this->editorPreviewMissingImages = ($draft['editorPreviewMissingImages'] ?? false) === true;
+            $warnings = $draft['editorPreviewWarnings'] ?? [];
+            abort_unless(is_array($warnings) && array_is_list($warnings), 422, 'Editor preview warnings are invalid.');
+            foreach ($warnings as $warning) {
+                abort_unless(is_string($warning), 422, 'Editor preview warnings are invalid.');
+            }
+            $this->editorPreviewWarnings = $warnings;
+            $notices = $draft['imageChangeNotices'] ?? [];
+            abort_unless(is_array($notices), 422, 'Image change notices are invalid.');
+            foreach ($notices as $index => $notice) {
+                abort_unless(is_int($index) && in_array($notice, ['uploaded', 'removed'], true), 422, 'Image change notices are invalid.');
+            }
+            $this->imageChangeNotices = $notices;
             $this->isDraft = true;
         } else {
             $this->baseWidth = $content->base_width;
@@ -85,7 +120,8 @@ new #[Title('Final view')] class extends Component
 
         $userId = Auth::id();
         abort_unless(is_string($userId), 403);
-        $png = $renderer->render($this->elements, $this->baseWidth, $this->baseHeight, $this->contentRotation, language: $content->language);
+        $png = $renderer->render($this->elements, $this->baseWidth, $this->baseHeight, $this->contentRotation, language: $content->language, contentId: $content->id);
+        $this->missingImages = $renderer->hasMissingImages();
         $this->imageToken = $previewImages->put($content->id, $userId, $png);
     }
 
@@ -111,6 +147,12 @@ new #[Title('Final view')] class extends Component
                 'elements' => $this->elements,
                 'newContentName' => $this->newContentName,
                 'loadedVersion' => $this->loadedVersion,
+                'missingImages' => $this->missingImages,
+                'editorPreviewToken' => $this->editorPreviewToken,
+                'editorPreviewSignature' => $this->editorPreviewSignature,
+                'editorPreviewMissingImages' => $this->editorPreviewMissingImages,
+                'editorPreviewWarnings' => $this->editorPreviewWarnings,
+                'imageChangeNotices' => $this->imageChangeNotices,
             ]);
         }
 

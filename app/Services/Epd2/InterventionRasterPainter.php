@@ -9,6 +9,7 @@ use Intervention\Image\Alignment;
 use Intervention\Image\Format;
 use Intervention\Image\Geometry\Factories\PolygonFactory;
 use Intervention\Image\Geometry\Factories\RectangleFactory;
+use Intervention\Image\Interfaces\ExceptionInterface;
 use Intervention\Image\Interfaces\FontProcessorInterface;
 use Intervention\Image\Interfaces\ImageInterface;
 use Intervention\Image\Interfaces\ImageManagerInterface;
@@ -37,6 +38,47 @@ final class InterventionRasterPainter implements RasterPainter
         throw_unless($image->origin()->format() === Format::PNG, RuntimeException::class, 'The raster image is not a PNG.');
 
         return new InterventionRasterImage($image);
+    }
+
+    public function readBinary(string $bytes): RasterImage
+    {
+        return new InterventionRasterImage($this->images->decodeBinary($bytes));
+    }
+
+    public function inspectImage(string $bytes): array
+    {
+        // PHP's standard metadata parser checks dimensions before the driver allocates pixels.
+        $info = @getimagesizefromstring($bytes);
+        $type = is_array($info) ? match ($info[2]) {
+            IMAGETYPE_GIF => 'gif',
+            IMAGETYPE_JPEG => 'jpeg',
+            IMAGETYPE_PNG => 'png',
+            IMAGETYPE_BMP => 'bmp',
+            IMAGETYPE_WEBP => 'webp',
+            IMAGETYPE_AVIF => 'avif',
+            default => null,
+        } : null;
+        throw_unless(is_array($info) && $type !== null, RuntimeException::class, 'The file is not a supported image. Use a direct image URL, not a web page.');
+
+        return ['width' => $info[0], 'height' => $info[1], 'type' => $type];
+    }
+
+    public function normalizeImage(string $bytes, int $width, int $height): string
+    {
+        try {
+            $image = $this->images->decodeBinary($bytes);
+            throw_if($image->isAnimated(), RuntimeException::class, 'Animated images are not supported.');
+            $factor = min(1, max($width / $image->width(), $height / $image->height()));
+            if ($factor < 1) {
+                $image->resize(max(1, (int) round($image->width() * $factor)), max(1, (int) round($image->height() * $factor)));
+            }
+
+            $image->removeProfile();
+
+            return (string) $image->encodeUsingFormat(Format::PNG, strip: true);
+        } catch (ExceptionInterface $exception) {
+            throw new RuntimeException('The image could not be decoded.', previous: $exception);
+        }
     }
 
     public function icon(string $character, int $size, string $color): RasterImage

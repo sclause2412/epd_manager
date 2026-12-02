@@ -2,10 +2,12 @@
 
 use App\Models\Content;
 use App\Models\User;
+use App\Services\Epd2\ContentImages;
 use App\Support\ContentDimensionValidator;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\Facades\Storage;
 use Livewire\Attributes\Locked;
 use Livewire\Attributes\Title;
 use Livewire\Component;
@@ -33,7 +35,7 @@ new #[Title('Content')] class extends Component
         $this->targetHeight = $content->base_height;
     }
 
-    public function duplicate(): mixed
+    public function duplicate(ContentImages $images): mixed
     {
         $content = Content::query()->findOrFail($this->contentId);
         Gate::authorize('view', $content);
@@ -47,7 +49,7 @@ new #[Title('Content')] class extends Component
         ContentDimensionValidator::validateBaseDimensions($this->targetWidth, $this->targetHeight);
 
         $layout = is_array($content->layout) ? $this->scaleLayout($content->layout, $content->base_width, $content->base_height, $this->targetWidth, $this->targetHeight, $this->scaling) : null;
-        $duplicated = DB::transaction(function () use ($content, $layout, $user): Content {
+        $duplicated = DB::transaction(function () use ($content, $layout, $user, $images): Content {
             $duplicated = Content::create([
                 'name' => $content->name,
                 'description' => $content->description,
@@ -66,11 +68,15 @@ new #[Title('Content')] class extends Component
                 'language' => $content->language,
                 'dithering' => $content->dithering,
                 'data_source' => $content->data_source,
-                'layout' => $layout,
+                'layout' => null,
                 'last_editor_id' => $user->id,
                 'last_editor_name' => $user->name,
                 'last_changed_at' => now(),
             ]);
+            if ($layout !== null) {
+                $duplicated->layout = $images->copyLayout($layout, $content->id, $duplicated->id);
+                $duplicated->save();
+            }
             $duplicated->users()->attach($user->id);
 
             return $duplicated;
@@ -84,13 +90,14 @@ new #[Title('Content')] class extends Component
         $content = Content::query()->findOrFail($this->contentId);
         Gate::authorize('delete', $content);
         $content->delete();
+        report_unless(Storage::disk('local')->deleteDirectory('content-images/'.$content->id), new \RuntimeException('Could not delete the content images.'));
 
         return $this->redirect(route('contents.index'), navigate: true);
     }
 
     /**
-     * @param  array<mixed, mixed>  $layout
-     * @return array<mixed, mixed>
+     * @param  array<string, mixed>  $layout
+     * @return array<string, mixed>
      */
     private function scaleLayout(array $layout, int $sourceWidth, int $sourceHeight, int $targetWidth, int $targetHeight, string $scaling): array
     {
@@ -108,8 +115,10 @@ new #[Title('Content')] class extends Component
     }
 
     /**
-     * @param  array<mixed, mixed>  $value
-     * @return array<mixed, mixed>
+     * @template TKey of array-key
+     *
+     * @param  array<TKey, mixed>  $value
+     * @return array<TKey, mixed>
      */
     private function scaleLayoutValues(array $value, float $scaleX, float $scaleY): array
     {

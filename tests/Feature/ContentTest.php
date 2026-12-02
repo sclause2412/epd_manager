@@ -7,10 +7,22 @@ use App\Models\DisplayApiKey;
 use App\Models\Tag;
 use App\Models\User;
 use App\Policies\ContentPolicy;
+use App\Services\Epd2\ContentImages;
 use App\Services\Epd2\ContentLayoutRenderer;
+use App\Services\Epd2\ExternalImages;
 use App\Services\Epd2\PreviewImageStore;
+use App\Services\Epd2\RasterPainter;
+use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Date;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
+use Intervention\Image\Colors\Profile;
+use Intervention\Image\Drivers\Imagick\Driver as ImagickDriver;
+use Intervention\Image\Format;
+use Intervention\Image\ImageManager;
 use Intervention\Image\Interfaces\ImageManagerInterface;
 use Livewire\Livewire;
 use Symfony\Component\HttpKernel\Exception\HttpException;
@@ -578,6 +590,725 @@ test('content editor previews and saves the text formatting options', function (
         'wrap' => true,
         'max_lines' => 2,
     ]);
+});
+
+test('image editor shows alignment only for applicable display modes', function (string $mode, bool $showsAlignment): void {
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    $content->users()->attach($user);
+
+    $editor = Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->call('addElement')
+        ->call('changeElementType', 0, 'image')
+        ->set('elements.0.settings.mode', $mode)
+        ->assertSeeHtmlInOrder([__('Image display mode'), __('Image source'), __('Image upload')])
+        ->assertDontSee(__('Size'))
+        ->assertDontSee(__('Color (HEX)'))
+        ->assertDontSee(__('Bold'))
+        ->assertDontSee(__('Italic'))
+        ->assertDontSee('value="scale-down"', false)
+        ->assertDontSee('value="crop"', false)
+        ->assertDontSee('value="fit"', false);
+
+    if ($showsAlignment) {
+        $editor->assertSee(__('Horizontal alignment'))->assertSee(__('Vertical alignment'));
+    } else {
+        $editor->assertDontSee(__('Horizontal alignment'))->assertDontSee(__('Vertical alignment'));
+    }
+
+    $editor->set('elements.0.style.align', 'right')
+        ->set('elements.0.style.vertical_align', 'bottom')
+        ->call('save')
+        ->assertHasNoErrors();
+
+    $saved = $content->refresh()->layout['elements'][0];
+    expect($saved['settings']['mode'])->toBe($mode)
+        ->and($saved['style']['align'])->toBe('right')
+        ->and($saved['style']['vertical_align'])->toBe('bottom');
+})->with([
+    'fill' => ['fill', false],
+    'contain' => ['contain', true],
+    'cover' => ['cover', true],
+    'none' => ['none', true],
+]);
+
+test('legacy image display modes remain editable', function (string $oldMode, string $newMode): void {
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['layout' => ['elements' => [[
+        'type' => 'image', 'settings' => ['mode' => $oldMode],
+    ]]]]);
+    $content->users()->attach($user);
+
+    Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->assertSet('elements.0.settings.mode', $newMode)
+        ->call('save')
+        ->assertHasNoErrors();
+
+    expect($content->refresh()->layout['elements'][0]['settings']['mode'])->toBe($newMode);
+})->with([
+    'crop' => ['crop', 'cover'],
+    'fit' => ['fit', 'contain'],
+]);
+
+test('image uploads are normalized stored with their content and rendered after saving', function (): void {
+    Storage::fake('local');
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['base_width' => 80, 'base_height' => 60, 'layout' => ['elements' => []]]);
+    $content->users()->attach($user);
+
+    $editor = Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->call('addElement')
+        ->call('changeElementType', 0, 'image')
+        ->set('imageUploads.0', UploadedFile::fake()->image('photo.jpg', 200, 100))
+        ->assertHasNoErrors()
+        ->assertSee(__('Save the layout to apply the uploaded image.'))
+        ->assertDontSee(__('Save the layout to apply removal.'))
+        ->assertDontSee('photo.jpg')
+        ->call('preview')
+        ->assertHasNoErrors()
+        ->call('save')
+        ->assertHasNoErrors();
+
+    $path = $content->refresh()->layout['elements'][0]['settings']['asset'];
+    Storage::disk('local')->assertExists($path);
+    $image = resolve(ImageManagerInterface::class)->decodeBinary(Storage::disk('local')->get($path));
+    expect([$image->width(), $image->height()])->toBe([120, 60])
+        ->and($editor->get('renderedPreviewToken'))->not->toBeNull();
+    expect(fn () => resolve(ContentImages::class)->read('another-content', $path))->toThrow(RuntimeException::class);
+});
+
+test('invalid image uploads are rejected without replacing the existing image', function (): void {
+    Storage::fake('local');
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    $content->users()->attach($user);
+
+    $editor = Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->call('addElement')
+        ->call('changeElementType', 0, 'image')
+        ->set('imageUploads.0', UploadedFile::fake()->image('existing.png'));
+    $path = $editor->get('elements.0.settings.asset');
+
+    $editor
+        ->set('imageUploads.0', UploadedFile::fake()->createWithContent('not-image.txt', '<html>not an image</html>'))
+        ->assertHasErrors(['imageUploads.0'])
+        ->assertSet('elements.0.settings.asset', $path);
+});
+
+test('an oversized upload reports an error and finishes the upload interaction', function (): void {
+    Storage::fake('local');
+    config(['images.max_bytes' => 1024]);
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    $content->users()->attach($user);
+
+    Livewire::actingAs($user)->test('pages::contents.editor', ['content' => $content])
+        ->call('addElement')
+        ->call('changeElementType', 0, 'image')
+        ->set('imageUploads.0', UploadedFile::fake()->createWithContent('large.png', str_repeat('x', 2048)))
+        ->assertHasErrors(['imageUploads.0'])
+        ->assertDispatched('upload:finished')
+        ->assertSet('elements.0.settings.asset', '');
+});
+
+test('a selected image is uploaded to the draft and remains attached when reordering', function (): void {
+    Storage::fake('local');
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    $content->users()->attach($user);
+
+    $editor = Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->call('addElement')
+        ->call('changeElementType', 0, 'image')
+        ->call('addElement')
+        ->set('imageUploads.0', UploadedFile::fake()->image('photo.png'))
+        ->assertDontSee(__('Discard selected upload'))
+        ->assertHasNoErrors()
+        ->assertSee(__('Save the layout to apply the uploaded image.'))
+        ->call('moveElementDown', 0)
+        ->assertSet('elements.1.type', 'image')
+        ->assertSet('imageChangeNotices.1', 'uploaded')
+        ->call('save')
+        ->assertHasNoErrors();
+
+    expect($content->refresh()->layout['elements'][1]['settings']['asset'])->toBe($editor->get('elements.1.settings.asset'));
+    $editor->assertDontSee(__('Save the layout to apply the uploaded image.'));
+});
+
+test('uploaded images can be inspected and removed from the draft without deleting saved assets', function (): void {
+    Storage::fake('local');
+    $user = User::factory()->create(['permission_edit' => true]);
+    $other = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    $content->users()->attach($user);
+    $editor = Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->call('addElement')
+        ->call('changeElementType', 0, 'image')
+        ->set('imageUploads.0', UploadedFile::fake()->image('photo.png'))
+        ->assertSee(__('Uploaded image'))
+        ->assertDontSee(__('Save the layout to apply removal.'))
+        ->assertSee('wire:click="deleteImage(0)"', false)
+        ->call('save');
+    $path = $editor->get('elements.0.settings.asset');
+    $url = route('contents.uploaded-image', ['content' => $content, 'asset' => basename($path, '.png')]);
+
+    auth()->logout();
+    $this->get($url)->assertRedirect(route('login'));
+    $this->actingAs($user)->get($url)->assertOk()->assertHeader('Content-Type', 'image/png');
+    $this->get(route('contents.uploaded-image', ['content' => $content, 'asset' => 'invalid']))->assertNotFound();
+    $this->actingAs($other)->get($url)->assertForbidden();
+
+    $this->actingAs($user);
+    $editor->call('deleteImage', 0)->assertSet('elements.0.settings.asset', '')
+        ->assertSee(__('Save the layout to apply removal.'))
+        ->assertDontSee(__('Save the layout to apply the uploaded image.'));
+    expect($content->refresh()->layout['elements'][0]['settings']['asset'])->toBe($path);
+    Storage::disk('local')->assertExists($path);
+    $editor->call('save')->assertHasNoErrors();
+    $editor->assertDontSee(__('Save the layout to apply removal.'));
+    expect($content->refresh()->layout['elements'][0]['settings']['asset'])->toBe('');
+    Storage::disk('local')->assertExists($path);
+});
+
+test('requesting a missing uploaded image reports the error and returns not found', function (): void {
+    Storage::fake('local');
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create();
+    $content->users()->attach($user);
+    Log::spy();
+
+    $this->actingAs($user)->get(route('contents.uploaded-image', ['content' => $content, 'asset' => (string) Str::uuid()]))
+        ->assertNotFound();
+
+    Log::shouldHaveReceived('error')->once();
+});
+
+test('image change notices remain attached to their elements across final view and reordering', function (): void {
+    Storage::fake('local');
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    $content->users()->attach($user);
+
+    Livewire::actingAs($user)->test('pages::contents.editor', ['content' => $content])
+        ->call('addElement')
+        ->call('changeElementType', 0, 'image')
+        ->set('imageUploads.0', UploadedFile::fake()->image('photo.png'))
+        ->call('addElement')
+        ->call('moveElementDown', 0)
+        ->call('openFinalView')
+        ->assertRedirect(route('contents.preview', $content));
+
+    Livewire::actingAs($user)->test('pages::contents.preview', ['content' => $content])
+        ->call('backToEditor');
+    Livewire::actingAs($user)->test('pages::contents.editor', ['content' => $content])
+        ->assertSet('imageChangeNotices.1', 'uploaded')
+        ->assertSee(__('Save the layout to apply the uploaded image.'))
+        ->call('deleteImage', 1)
+        ->call('deleteElement', 0)
+        ->assertSet('imageChangeNotices.0', 'removed')
+        ->assertSee(__('Save the layout to apply removal.'));
+});
+
+test('missing images appear only in the editor preview and survive a final view round trip', function (string $source, string $url, string $warning): void {
+    Http::preventStrayRequests();
+    Http::fake(['http://8.8.8.8/unavailable' => Http::response('', 503)]);
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create([
+        'base_width' => 40, 'base_height' => 30,
+        'layout' => ['elements' => [[
+            'type' => 'image', 'x' => 5, 'y' => 5, 'width' => 20, 'height' => 20,
+            'settings' => ['source_type' => $source, 'url' => $url],
+        ]]],
+    ]);
+    $content->users()->attach($user);
+    $store = resolve(PreviewImageStore::class);
+    $decoder = resolve(ImageManagerInterface::class);
+    $editor = Livewire::actingAs($user)->test('pages::contents.editor', ['content' => $content])
+        ->call('preview')->assertSee($warning);
+    $editorToken = $editor->get('renderedPreviewToken');
+    $preview = $decoder->decodeBinary($store->get($content->id, $user->id, $editorToken));
+    expect($preview->colorAt(6, 8)->toHex())->not->toBe('ffffff');
+
+    $editor->call('openFinalView')->assertRedirect(route('contents.preview', $content));
+    $final = Livewire::actingAs($user)->test('pages::contents.preview', ['content' => $content])
+        ->assertOk()->assertDontSee($warning)->assertNotSet('editorPreviewWarnings', []);
+    $output = $decoder->decodeBinary($store->get($content->id, $user->id, $final->get('imageToken')));
+    expect($output->colorAt(6, 8)->toHex())->toBe('ffffff');
+
+    $final->call('backToEditor');
+    Livewire::actingAs($user)->test('pages::contents.editor', ['content' => $content])
+        ->assertSet('renderedPreviewToken', $editorToken)
+        ->assertSee($warning);
+})->with([
+    'no upload' => ['upload', '', 'No image source has been selected.'],
+    'no URL' => ['url', '', 'No image source has been selected.'],
+    'failed URL' => ['url', 'http://8.8.8.8/unavailable', 'server returned an error'],
+]);
+
+test('editor image preview retains the last good external image on refresh failure', function (): void {
+    Http::preventStrayRequests();
+    $url = 'http://8.8.8.8/stale-image';
+    $painter = resolve(RasterPainter::class);
+    $image = $painter->canvas(20, 20, false);
+    $painter->shape($image, 'rectangle', '#FF0000', '#FF0000', 0, []);
+    Http::fake([$url => Http::sequence()->push($image->png())->push('', 503)]);
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create([
+        'base_width' => 40, 'base_height' => 30,
+        'layout' => ['elements' => [[
+            'type' => 'image', 'width' => 20, 'height' => 20,
+            'settings' => ['source_type' => 'url', 'url' => $url],
+        ]]],
+    ]);
+    $content->users()->attach($user);
+    $editor = Livewire::actingAs($user)->test('pages::contents.editor', ['content' => $content])
+        ->call('preview')->assertHasNoErrors();
+    $key = 'external-image:'.hash('sha256', $url.':40:30');
+    $cached = Cache::get($key);
+    $cached['checked_at'] = time() - 3601;
+    Cache::forever($key, $cached);
+
+    $editor->call('preview')->assertSee('server returned an error')->assertSet('previewHasMissingImages', false);
+    $png = resolve(PreviewImageStore::class)->get($content->id, $user->id, $editor->get('renderedPreviewToken'));
+    expect(resolve(ImageManagerInterface::class)->decodeBinary($png)->colorAt(10, 10)->toHex())->toBe('ff0000');
+});
+
+test('external images are fetched and cached while unsafe redirects are refused', function (): void {
+    Http::preventStrayRequests();
+    Cache::flush();
+    $file = UploadedFile::fake()->image('source.png', 10, 10);
+    $bytes = file_get_contents($file->getRealPath());
+    Http::fake([
+        'http://8.8.8.8/image' => Http::response($bytes),
+        'http://8.8.8.8/redirect' => Http::response('', 302, ['Location' => 'http://127.0.0.1/private']),
+    ]);
+
+    $images = resolve(ExternalImages::class);
+    $first = $images->get('http://8.8.8.8/image', 80, 60);
+    $second = $images->get('http://8.8.8.8/image', 80, 60);
+    $unsafe = $images->get('http://8.8.8.8/redirect', 80, 60);
+
+    expect($first['image'])->toStartWith("\x89PNG")
+        ->and($second['image'])->toBe($first['image'])
+        ->and($unsafe['image'])->toBeNull()
+        ->and($unsafe['warning'])->toContain('non-public');
+    Http::assertSentCount(2);
+});
+
+test('external images reject non-public addresses without making requests', function (string $url): void {
+    Http::preventStrayRequests();
+    Http::fake();
+
+    $result = resolve(ExternalImages::class)->get($url, 80, 60);
+
+    expect($result['image'])->toBeNull()->and($result['warning'])->not->toBeNull();
+    Http::assertNothingSent();
+})->with([
+    'localhost' => 'http://127.0.0.1/image',
+    'link local' => 'http://169.254.169.254/image',
+    'carrier NAT' => 'http://100.64.0.1/image',
+    'mapped IPv6' => 'http://[::ffff:127.0.0.1]/image',
+]);
+
+test('external image failures use the last good image and show a warning', function (): void {
+    Http::preventStrayRequests();
+    $url = 'http://8.8.8.8/image';
+    $file = UploadedFile::fake()->image('source.png', 10, 10);
+    $bytes = file_get_contents($file->getRealPath());
+    Http::fake([$url => Http::sequence()->push($bytes)->push('unavailable', 503)]);
+    $images = resolve(ExternalImages::class);
+    $first = $images->get($url, 80, 60);
+    $key = 'external-image:'.hash('sha256', $url.':80:60');
+    $cached = Cache::get($key);
+    $cached['checked_at'] = time() - 3601;
+    Cache::forever($key, $cached);
+    $result = $images->get($url, 80, 60);
+
+    expect($result['image'])->toBe($first['image'])
+        ->and($result['warning'])->toContain('server returned an error');
+});
+
+test('external images revalidate a cached image with its ETag', function (): void {
+    Http::preventStrayRequests();
+    $url = 'http://8.8.8.8/revalidated';
+    $file = UploadedFile::fake()->image('source.png', 10, 10);
+    $bytes = file_get_contents($file->getRealPath());
+    Http::fake([$url => Http::sequence()->push($bytes, 200, ['ETag' => '"version-1"'])->push('', 304)]);
+    $images = resolve(ExternalImages::class);
+    $first = $images->get($url, 80, 60);
+    $key = 'external-image:'.hash('sha256', $url.':80:60');
+    $cached = Cache::get($key);
+    $cached['checked_at'] = time() - 3601;
+    Cache::forever($key, $cached);
+
+    $second = $images->get($url, 80, 60);
+
+    expect($second['image'])->toBe($first['image'])->and($second['warning'])->toBeNull();
+    Http::assertSent(fn ($request) => $request->hasHeader('If-None-Match', '"version-1"'));
+});
+
+test('external image refresh replaces cached chunks and uses Last-Modified', function (): void {
+    Http::preventStrayRequests();
+    $url = 'http://8.8.8.8/changed-image';
+    $painter = resolve(RasterPainter::class);
+    $firstImage = $painter->canvas(10, 10, false);
+    $secondImage = $painter->canvas(10, 10, false);
+    $painter->shape($secondImage, 'rectangle', '#FF0000', '#FF0000', 0, []);
+    $modified = 'Wed, 21 Oct 2015 07:28:00 GMT';
+    Http::fake([$url => Http::sequence()->push($firstImage->png(), 200, ['Last-Modified' => $modified])->push($secondImage->png())]);
+    $images = resolve(ExternalImages::class);
+    $first = $images->get($url, 80, 60);
+    $key = 'external-image:'.hash('sha256', $url.':80:60');
+    $cached = Cache::get($key);
+    $oldChunkKey = "$key:{$cached['version']}:0";
+    $cached['checked_at'] = time() - 3601;
+    Cache::forever($key, $cached);
+
+    $second = $images->get($url, 80, 60);
+
+    expect($second['image'])->not->toBe($first['image'])
+        ->and(Cache::has($oldChunkKey))->toBeFalse();
+    Http::assertSent(fn ($request) => $request->hasHeader('If-Modified-Since', $modified));
+});
+
+test('damaged external image cache is rejected and reported before refresh', function (bool $missing): void {
+    Http::preventStrayRequests();
+    $url = 'http://8.8.8.8/damaged-cache';
+    Http::fake([$url => Http::response('', 503)]);
+    $key = 'external-image:'.hash('sha256', $url.':80:60');
+    $version = hash('sha256', 'expected-image');
+    Cache::forever($key, ['version' => $version, 'parts' => 1, 'checked_at' => time()]);
+    if (! $missing) {
+        Cache::forever("$key:$version:0", base64_encode('wrong-image'));
+    }
+    Log::spy();
+
+    $result = resolve(ExternalImages::class)->get($url, 80, 60);
+
+    expect($result['image'])->toBeNull()->and($result['warning'])->toContain('server returned an error');
+    Log::shouldHaveReceived('warning')->with($missing ? 'The cached external image is incomplete.' : 'The cached external image is invalid.')->once();
+    Http::assertSentCount(1);
+})->with([true, false]);
+
+test('external image redirects are limited and malformed locations are rejected', function (string $location, string $warning): void {
+    Http::preventStrayRequests();
+    $url = 'http://8.8.8.8/redirect-loop';
+    Http::fake([$url => Http::response('', 302, ['Location' => $location])]);
+
+    $result = resolve(ExternalImages::class)->get($url, 80, 60);
+
+    expect($result['image'])->toBeNull()->and($result['warning'])->toContain($warning);
+})->with([
+    'loop' => ['/redirect-loop', 'too many redirects'],
+    'invalid port' => ['http://example.com:999999/image', 'redirect is invalid'],
+]);
+
+test('external images permit public IPv6 addresses', function (): void {
+    Http::preventStrayRequests();
+    $url = 'http://[2001:4860:4860::8888]/image';
+    $file = UploadedFile::fake()->image('source.png', 10, 10);
+    Http::fake([$url => Http::response(file_get_contents($file->getRealPath()))]);
+    $images = resolve(ExternalImages::class);
+
+    $public = $images->get($url, 80, 60);
+
+    expect($public['image'])->toStartWith("\x89PNG");
+    Http::assertSentCount(1);
+});
+
+test('external images refuse localhost when DNS resolves it to a private address', function (): void {
+    Http::preventStrayRequests();
+
+    $result = resolve(ExternalImages::class)->get('http://localhost/image', 80, 60);
+
+    expect($result['image'])->toBeNull();
+    expect($result['warning'])->toContain('non-public');
+    Http::assertNothingSent();
+});
+
+test('external image downloads are stopped when the size limit is exceeded', function (bool $knownTotal): void {
+    Http::preventStrayRequests();
+    $url = 'http://8.8.8.8/large-image';
+    $called = false;
+    $limit = config()->integer('images.max_bytes');
+    Http::fake([$url => function ($request, array $options) use (&$called, $knownTotal, $limit) {
+        $called = true;
+        $options['progress']($knownTotal ? $limit + 1 : 0, $knownTotal ? 0 : $limit + 1);
+
+        return Http::response();
+    }]);
+
+    $result = resolve(ExternalImages::class)->get($url, 80, 60);
+
+    expect($called)->toBeTrue();
+    expect($result['image'])->toBeNull();
+    expect($result['warning'])->toBe('The image exceeds the maximum size.');
+})->with([true, false]);
+
+test('image normalization rejects damaged GIF structures and decoder errors', function (): void {
+    $images = resolve(ContentImages::class);
+    $gif = base64_decode('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', true);
+    $frame = strpos($gif, "\x2c", 19);
+    $file = UploadedFile::fake()->image('source.png', 10, 10);
+    $png = file_get_contents($file->getRealPath());
+
+    expect($images->normalize($gif, 80, 60))->toStartWith("\x89PNG")
+        ->and(fn () => $images->normalize(substr_replace($gif, "\0", $frame, 1), 80, 60))
+        ->toThrow(RuntimeException::class, 'The image could not be decoded.')
+        ->and(fn () => $images->normalize(substr($gif, 0, -1), 80, 60))
+        ->toThrow(RuntimeException::class, 'The image could not be decoded.')
+        ->and(fn () => $images->normalize(substr($png, 0, 40), 80, 60))
+        ->toThrow(RuntimeException::class, 'The image could not be decoded.');
+});
+
+test('AVIF animation tracks are rejected with extended and open-ended box sizes', function (string $box): void {
+    $image = resolve(ImageManagerInterface::class)->createImage(10, 10);
+    if (! $image->driver()->supports(Format::AVIF)) {
+        test()->markTestSkipped('The configured image driver does not support AVIF.');
+    }
+    $avif = (string) $image->encodeUsingFormat(Format::AVIF);
+
+    expect(fn () => resolve(ContentImages::class)->normalize($avif.$box, 80, 60))
+        ->toThrow(RuntimeException::class, 'Animated images are not supported.');
+})->with([
+    'extended' => [pack('N', 1).'moov'.pack('NN', 0, 16)],
+    'open ended' => [pack('N', 0).'moov'],
+]);
+
+test('animated GIF and PNG images are rejected', function (): void {
+    $images = resolve(ContentImages::class);
+    $gif = base64_decode('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', true);
+    $frame = strpos($gif, "\x2c", 19);
+    $animatedGif = substr($gif, 0, -1).substr($gif, $frame, -1)."\x3b";
+    $file = UploadedFile::fake()->image('source.png', 10, 10);
+    $png = file_get_contents($file->getRealPath());
+    $chunkData = pack('NN', 2, 0);
+    $chunk = pack('N', strlen($chunkData)).'acTL'.$chunkData.pack('N', crc32('acTL'.$chunkData));
+    $animatedPng = substr($png, 0, 33).$chunk.substr($png, 33);
+
+    expect(fn () => $images->normalize($animatedGif, 80, 60))->toThrow(RuntimeException::class, 'Animated images are not supported.')
+        ->and(fn () => $images->normalize($animatedPng, 80, 60))->toThrow(RuntimeException::class, 'Animated images are not supported.');
+});
+
+test('image dimensions are checked before decoding', function (): void {
+    $file = UploadedFile::fake()->image('source.png', 10, 10);
+    $png = file_get_contents($file->getRealPath());
+    $oversized = substr_replace($png, pack('N', 20001), 16, 4);
+    config(['images.max_pixels' => 99]);
+    $images = resolve(ContentImages::class);
+
+    expect(fn () => $images->normalize($png, 80, 60))->toThrow(RuntimeException::class, 'The image dimensions exceed the permitted limit.')
+        ->and(fn () => $images->normalize($oversized, 80, 60))->toThrow(RuntimeException::class, 'The image dimensions exceed the permitted limit.');
+});
+
+test('AVIF images use the configured driver and reject animation tracks', function (): void {
+    $image = resolve(ImageManagerInterface::class)->createImage(10, 10);
+    if (! $image->driver()->supports(Format::AVIF)) {
+        test()->markTestSkipped('The configured image driver does not support AVIF.');
+    }
+    $avif = (string) $image->fill('#ff0000')->encodeUsingFormat(Format::AVIF);
+    $images = resolve(ContentImages::class);
+
+    $png = $images->normalize($avif, 80, 60);
+    $decoded = resolve(ImageManagerInterface::class)->decodeBinary($png);
+
+    expect([$decoded->width(), $decoded->height()])->toBe([10, 10])
+        ->and(fn () => $images->normalize($avif.pack('N', 8).'moov', 80, 60))->toThrow(RuntimeException::class, 'Animated images are not supported.')
+        ->and(fn () => $images->normalize(substr_replace($avif, 'avis', 8, 4), 80, 60))->toThrow(RuntimeException::class, 'Animated images are not supported.');
+});
+
+test('image normalization preserves transparency and applies the upload scaling formula', function (int $width, int $height, int $expectedWidth, int $expectedHeight): void {
+    $painter = resolve(RasterPainter::class);
+    $source = $painter->canvas($width, $height, true);
+    $red = $painter->canvas(intdiv($width, 2), $height, true);
+    $painter->shape($red, 'rectangle', '#FF0000', '#FF0000', 0, []);
+    $source->insert($red, 0, 0);
+
+    $png = resolve(ContentImages::class)->normalize($source->png(), 80, 60);
+    $image = resolve(ImageManagerInterface::class)->decodeBinary($png);
+
+    expect([$image->width(), $image->height()])->toBe([$expectedWidth, $expectedHeight])
+        ->and($image->colorAt(1, 1)->toHex())->toBe('ff0000')
+        ->and($image->colorAt($expectedWidth - 2, 1)->isClear())->toBeTrue();
+})->with([[200, 100, 120, 60], [20, 10, 20, 10]]);
+
+test('image normalization applies EXIF orientation and removes metadata', function (): void {
+    $file = UploadedFile::fake()->image('photo.jpg', 30, 10);
+    $jpeg = file_get_contents($file->getRealPath());
+    $exif = "Exif\0\0II\x2A\x00\x08\x00\x00\x00\x01\x00\x12\x01\x03\x00\x01\x00\x00\x00\x06\x00\x00\x00\x00\x00\x00\x00";
+    $jpeg = substr($jpeg, 0, 2)."\xFF\xE1".pack('n', strlen($exif) + 2).$exif.substr($jpeg, 2);
+
+    $png = resolve(ContentImages::class)->normalize($jpeg, 80, 80);
+    $image = resolve(ImageManagerInterface::class)->decodeBinary($png);
+
+    expect([$image->width(), $image->height()])->toBe([10, 30])
+        ->and($png)->not->toContain('Exif');
+});
+
+test('embedded color profiles are ignored and removed during normalization', function (): void {
+    $file = UploadedFile::fake()->image('photo.jpg', 10, 10);
+    $jpeg = file_get_contents($file->getRealPath());
+    $profile = "ICC_PROFILE\0\x01\x01".'test profile';
+    $withProfile = substr($jpeg, 0, 2)."\xFF\xE2".pack('n', strlen($profile) + 2).$profile.substr($jpeg, 2);
+    $images = resolve(ContentImages::class);
+
+    $png = $images->normalize($withProfile, 80, 60);
+
+    expect($png)->toBe($images->normalize($jpeg, 80, 60))
+        ->and($png)->not->toContain('iCCP');
+});
+
+test('normalization removes embedded color profiles with the optional Imagick driver', function (): void {
+    $profilePath = '/usr/share/color/icc/ghostscript/srgb.icc';
+    if (! extension_loaded('imagick') || ! is_file($profilePath)) {
+        test()->markTestSkipped('Optional Imagick or test color profile is unavailable.');
+    }
+    $manager = ImageManager::usingDriver(ImagickDriver::class);
+    app()->instance(ImageManagerInterface::class, $manager);
+    $image = $manager->createImage(10, 10)->fill('red')->setProfile(Profile::fromPath($profilePath));
+    $source = (string) $image->encodeUsingFormat(Format::PNG);
+
+    $png = resolve(ContentImages::class)->normalize($source, 80, 60);
+
+    expect($source)->toContain('iCCP')
+        ->and($png)->not->toContain('iCCP')
+        ->and($manager->decodeBinary($png)->colorAt(5, 5)->toHex())->toBe('ff0000');
+});
+
+test('switching image sources replaces the upload field and retains the URL', function (): void {
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    $content->users()->attach($user);
+
+    Livewire::actingAs($user)->test('pages::contents.editor', ['content' => $content])
+        ->call('addElement')
+        ->call('changeElementType', 0, 'image')
+        ->assertSeeHtml('wire:key="image-source-fields-0-upload"')
+        ->set('elements.0.settings.source_type', 'url')
+        ->assertSeeHtml('wire:key="image-source-fields-0-url"')
+        ->assertSee(__('Direct image URL'))
+        ->assertDontSee('wire:model="imageUploads.0"', false)
+        ->set('elements.0.settings.url', 'https://example.com/image.png')
+        ->set('elements.0.settings.source_type', 'upload')
+        ->assertSeeHtml('wire:key="image-source-fields-0-upload"')
+        ->assertSee(__('Image upload'))
+        ->set('elements.0.settings.source_type', 'url')
+        ->assertSet('elements.0.settings.url', 'https://example.com/image.png');
+});
+
+test('the editor saves and previews a direct image URL', function (): void {
+    Http::preventStrayRequests();
+    $url = 'http://8.8.8.8/editor-image';
+    $file = UploadedFile::fake()->image('source.png', 10, 10);
+    Http::fake([$url => Http::response(file_get_contents($file->getRealPath()))]);
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    $content->users()->attach($user);
+
+    Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->call('addElement')
+        ->call('changeElementType', 0, 'image')
+        ->set('elements.0.settings.source_type', 'url')
+        ->assertSee(__('Direct image URL'))
+        ->set('elements.0.settings.url', $url)
+        ->call('preview')
+        ->assertHasNoErrors()
+        ->call('save')
+        ->assertHasNoErrors();
+
+    expect($content->refresh()->layout['elements'][0]['settings']['url'])->toBe($url);
+    Http::assertSentCount(1);
+});
+
+test('a failed image URL leaves the preview available and displays guidance', function (): void {
+    Http::preventStrayRequests();
+    $url = 'http://8.8.8.8/page';
+    Http::fake([$url => Http::response('<html>Not an image</html>')]);
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    $content->users()->attach($user);
+
+    Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->call('addElement')
+        ->call('changeElementType', 0, 'image')
+        ->set('elements.0.settings.source_type', 'url')
+        ->set('elements.0.settings.url', $url)
+        ->call('preview')
+        ->assertHasErrors(['preview'])
+        ->assertSee('Use a direct image URL')
+        ->assertSee('preview-image/', false);
+
+    Http::assertSentCount(1);
+});
+
+test('save as new requires a preview without missing images', function (): void {
+    $user = User::factory()->create(['permission_edit' => true, 'permission_create' => true]);
+    $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    $content->users()->attach($user);
+
+    Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->call('addElement')
+        ->call('changeElementType', 0, 'image')
+        ->call('preview')
+        ->call('saveAsNew')
+        ->assertHasErrors(['preview'])
+        ->assertSee(__('Resolve missing images before saving as new.'))
+        ->assertNoRedirect();
+
+    expect(Content::query()->count())->toBe(1);
+});
+
+test('duplicating content copies uploaded image assets independently', function (): void {
+    Storage::fake('local');
+    $admin = User::factory()->create(['permission_admin' => true, 'permission_create' => true]);
+    $original = Content::factory()->create(['layout' => ['elements' => []]]);
+    $file = UploadedFile::fake()->image('source.png', 10, 10);
+    $path = resolve(ContentImages::class)->store($original->id, file_get_contents($file->getRealPath()));
+    $original->layout = ['elements' => [['type' => 'image', 'settings' => ['asset' => $path]]]];
+    $original->save();
+
+    Livewire::actingAs($admin)
+        ->test('pages::contents.show', ['content' => $original])
+        ->call('duplicate')
+        ->assertRedirect();
+
+    $copy = Content::query()->whereKeyNot($original->id)->sole();
+    $copyPath = $copy->layout['elements'][0]['settings']['asset'];
+    expect($copyPath)->not->toBe($path)
+        ->and(Storage::disk('local')->get($copyPath))->toBe(Storage::disk('local')->get($path));
+    Storage::disk('local')->assertExists($copyPath);
+});
+
+test('save as new copies images from the current draft', function (): void {
+    Storage::fake('local');
+    $user = User::factory()->create(['permission_edit' => true, 'permission_create' => true]);
+    $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    $content->users()->attach($user);
+
+    Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->call('addElement')
+        ->call('changeElementType', 0, 'image')
+        ->set('imageUploads.0', UploadedFile::fake()->image('photo.png', 10, 10))
+        ->call('preview')
+        ->set('newContentName', 'Independent copy')
+        ->call('saveAsNew')
+        ->assertHasNoErrors()
+        ->assertRedirect();
+
+    $copy = Content::query()->where('name', 'Independent copy')->sole();
+    $copyPath = $copy->layout['elements'][0]['settings']['asset'];
+    expect($copyPath)->toStartWith('content-images/'.$copy->id.'/');
+    Storage::disk('local')->assertExists($copyPath);
 });
 
 test('date and time elements expose text styling and save custom formatting', function (): void {

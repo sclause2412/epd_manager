@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use App\Http\Controllers\Api\DisplayController;
 use App\Http\Controllers\ContentPreviewImageController;
+use App\Http\Controllers\ContentUploadedImageController;
 use Illuminate\Support\Facades\Route;
 
 Route::view('/', 'welcome')->name('home');
@@ -21,6 +22,8 @@ Route::middleware(['auth', 'verified'])->group(function (): void {
     Route::livewire('/contents/{content}/preview', 'pages::contents.preview')->name('contents.preview');
     Route::get('/contents/{content}/preview-image/{token}', ContentPreviewImageController::class)
         ->name('contents.preview-image');
+    Route::get('/contents/{content}/uploaded-image/{asset}', ContentUploadedImageController::class)
+        ->whereUuid('asset')->name('contents.uploaded-image');
     Route::livewire('/contents/{content}/settings', 'pages::contents.settings')->name('contents.settings');
     Route::livewire('/setup', 'pages::contents.setup')->name('setup');
 });

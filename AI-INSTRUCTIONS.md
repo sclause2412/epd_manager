@@ -757,8 +757,9 @@ the exact reference HEX from the central logical color table.
 
 -   Correct EXIF orientation and remove EXIF metadata.
 
--   Respect embedded ICC profiles, convert to sRGB, then remove original
-    profile metadata.
+-   Do not support or convert embedded color profiles. Users must adjust
+    uploaded images beforehand if needed; trust the colors supplied by
+    external image sources. Remove profile metadata during normalization.
 
 -   Uploaded originals are content-specific assets.
 
@@ -965,8 +966,10 @@ pipeline as a real display request.
 
 -   A failed element should be logged; continue rendering the rest where
     safe.
--   Preview shows a visible error marker at the element position and
-    understandable message.
+-   The editor layout preview shows a visible error marker at the element
+    position and an understandable message. The display-rendering view
+    shows the actual rendering without image placeholders or image error
+    messages; a missing image is simply absent.
 -   A hard rendering error that prevents successful preview blocks Save
     as New, but not Save layout.
 -   Warning-only fallback (e.g. stale external data) may still count as
@@ -1591,7 +1594,7 @@ Unknown display colors.
     compatibility.
 -   Verify palette conversion/dithering and sharp undithered
     QR/barcodes.
--   Verify transparency and ICC-to-sRGB handling.
+-   Verify transparency and removal of embedded color-profile metadata.
 -   Verify last-good output is retained on failures.
 -   Verify 50 MB hard limit behavior.
 

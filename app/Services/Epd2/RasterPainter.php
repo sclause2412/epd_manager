@@ -10,6 +10,13 @@ interface RasterPainter
 
     public function readPng(string $path): RasterImage;
 
+    public function readBinary(string $bytes): RasterImage;
+
+    /** @return array{width: int, height: int, type: string} */
+    public function inspectImage(string $bytes): array;
+
+    public function normalizeImage(string $bytes, int $width, int $height): string;
+
     public function icon(string $character, int $size, string $color): RasterImage;
 
     public function line(RasterImage $image, int $x1, int $y1, int $x2, int $y2, string $color, int $width = 1): void;

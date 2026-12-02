@@ -35,6 +35,9 @@ final class AppServiceProvider extends ServiceProvider
     public function boot(): void
     {
         $this->configureDefaults();
+        if (config('livewire.temporary_file_upload.rules') === null) {
+            config(['livewire.temporary_file_upload.rules' => ['required', 'file', 'max:'.(int) ceil(config()->integer('images.max_bytes') / 1024)]]);
+        }
     }
 
     /**

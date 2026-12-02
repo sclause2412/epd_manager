@@ -2,6 +2,7 @@
 
 use App\Models\Content;
 use App\Models\User;
+use App\Services\Epd2\ContentImages;
 use App\Services\Epd2\ContentLayoutRenderer;
 use App\Services\Epd2\DateTimeFormats;
 use App\Services\Epd2\LucideFont;
@@ -15,16 +16,20 @@ use Illuminate\Validation\Rule;
 use Livewire\Attributes\Locked;
 use Livewire\Attributes\Title;
 use Livewire\Component;
+use Livewire\Features\SupportFileUploads\TemporaryUploadedFile;
+use Livewire\WithFileUploads;
 
 new #[Title('Content editor')] class extends Component
 {
+    use WithFileUploads;
+
     private const ELEMENT_TYPES = [
         'text' => 'Fixed text',
         'datetime' => 'Date and time',
         'news' => 'News (not ready)',
         'weather' => 'Weather (not ready)',
         'calendar' => 'Calendar (not ready)',
-        'image' => 'Image (not ready)',
+        'image' => 'Image',
         'shape' => 'Shape',
         'icon' => 'Lucide icon',
         'qr' => 'QR code (not ready)',
@@ -59,6 +64,13 @@ new #[Title('Content editor')] class extends Component
     public ?string $renderedPreviewToken = null;
 
     #[Locked]
+    public bool $previewHasMissingImages = false;
+
+    /** @var list<string> */
+    #[Locked]
+    public array $previewWarnings = [];
+
+    #[Locked]
     public ?string $conflictMessage = null;
 
     #[Locked]
@@ -90,6 +102,13 @@ new #[Title('Content editor')] class extends Component
 
     /** @var array<int, array<string, mixed>> */
     public array $elements = [];
+
+    /** @var array<int, mixed> */
+    public array $imageUploads = [];
+
+    /** @var array<int, string> */
+    #[Locked]
+    public array $imageChangeNotices = [];
 
     public function mount(Content $content): void
     {
@@ -165,7 +184,7 @@ new #[Title('Content editor')] class extends Component
         $this->authorizeEditor();
         abort_unless(array_key_exists($index, $this->elements), 404);
         abort_unless(array_key_exists($type, self::ELEMENT_TYPES), 422);
-
+        unset($this->imageUploads[$index], $this->imageChangeNotices[$index]);
         $this->elements[$index]['type'] = $type;
         $this->elements[$index]['settings'] = $this->defaultSettings($type);
         $this->previewSignature = null;
@@ -191,7 +210,8 @@ new #[Title('Content editor')] class extends Component
         if ($index === 0) {
             return;
         }
-
+        $this->swapImageUploads($index, $index - 1);
+        $this->swapImageChangeNotices($index, $index - 1);
         [$this->elements[$index - 1], $this->elements[$index]] = [$this->elements[$index], $this->elements[$index - 1]];
         $this->elements = array_values($this->elements);
         $this->previewSignature = null;
@@ -205,7 +225,8 @@ new #[Title('Content editor')] class extends Component
         if ($index >= count($this->elements) - 1) {
             return;
         }
-
+        $this->swapImageUploads($index, $index + 1);
+        $this->swapImageChangeNotices($index, $index + 1);
         [$this->elements[$index], $this->elements[$index + 1]] = [$this->elements[$index + 1], $this->elements[$index]];
         $this->elements = array_values($this->elements);
         $this->previewSignature = null;
@@ -215,9 +236,37 @@ new #[Title('Content editor')] class extends Component
     {
         $this->authorizeEditor();
         abort_unless(array_key_exists($index, $this->elements), 404);
-
+        unset($this->imageUploads[$index]);
+        $uploads = [];
+        foreach ($this->imageUploads as $uploadIndex => $upload) {
+            $uploads[$uploadIndex > $index ? $uploadIndex - 1 : $uploadIndex] = $upload;
+        }
+        $this->imageUploads = $uploads;
+        unset($this->imageChangeNotices[$index]);
+        $notices = [];
+        foreach ($this->imageChangeNotices as $noticeIndex => $notice) {
+            $notices[$noticeIndex > $index ? $noticeIndex - 1 : $noticeIndex] = $notice;
+        }
+        $this->imageChangeNotices = $notices;
         array_splice($this->elements, $index, 1);
         $this->previewSignature = null;
+    }
+
+    public function deleteImage(int $index): void
+    {
+        $this->authorizeEditor();
+        abort_unless(isset($this->elements[$index]) && $this->elements[$index]['type'] === 'image', 404);
+        abort_unless(is_array($this->elements[$index]['settings'] ?? null), 422);
+
+        $this->elements[$index]['settings']['asset'] = '';
+        $this->imageChangeNotices[$index] = 'removed';
+        $this->previewSignature = null;
+    }
+
+    public function updatedImageUploads(mixed $value, ?string $key): void
+    {
+        abort_unless(is_string($key) && ctype_digit($key), 422, 'Invalid image upload index.');
+        $this->useImageUpload((int) $key, resolve(ContentImages::class));
     }
 
     public function preview(ContentLayoutRenderer $renderer, PreviewImageStore $previewImages, bool $showElementBounds = false): void
@@ -231,9 +280,15 @@ new #[Title('Content editor')] class extends Component
         $userId = Auth::id();
         abort_unless(is_string($userId), 403);
 
-        $png = $renderer->render(array_values($this->elements), $this->baseWidth, $this->baseHeight, $this->contentRotation, showElementBounds: $showElementBounds, language: $content->language);
+        $this->resetErrorBag('preview');
+        $png = $renderer->render(array_values($this->elements), $this->baseWidth, $this->baseHeight, $this->contentRotation, showElementBounds: $showElementBounds, language: $content->language, contentId: $content->id, showMissingImagePlaceholders: true);
+        $this->previewWarnings = $renderer->imageWarnings();
+        if ($this->previewWarnings !== []) {
+            $this->addError('preview', implode(' ', $this->previewWarnings));
+        }
         $this->renderedPreviewToken = $previewImages->put($content->id, $userId, $png);
         $this->previewSignature = $this->elementsSignature();
+        $this->previewHasMissingImages = $renderer->hasMissingImages();
     }
 
     public function save(): mixed
@@ -284,11 +339,14 @@ new #[Title('Content editor')] class extends Component
         $content = Content::query()->findOrFail($this->contentId);
         Gate::authorize('update', $content);
 
+        $this->imageUploads = [];
+        $this->imageChangeNotices = [];
+        $this->previewWarnings = [];
         $this->loadContent($content);
         $this->dispatch('content-editor-clean');
     }
 
-    public function saveAsNew(): mixed
+    public function saveAsNew(ContentImages $images): mixed
     {
         Gate::authorize('create', Content::class);
         $this->authorizeEditor();
@@ -296,6 +354,11 @@ new #[Title('Content editor')] class extends Component
 
         if ($this->previewSignature === null || ! hash_equals($this->previewSignature, $this->elementsSignature())) {
             $this->addError('preview', __('Preview the current layout before saving.'));
+
+            return null;
+        }
+        if ($this->previewHasMissingImages) {
+            $this->addError('preview', __('Resolve missing images before saving as new.'));
 
             return null;
         }
@@ -310,13 +373,15 @@ new #[Title('Content editor')] class extends Component
         $source = Content::query()->findOrFail($this->contentId);
         Gate::authorize('update', $source);
 
-        $content = DB::transaction(function () use ($source, $user): Content {
+        $content = DB::transaction(function () use ($source, $user, $images): Content {
             $content = $source->replicate();
             $content->name = trim($this->newContentName);
-            $content->layout = array_merge($this->layout, ['elements' => array_values($this->elements)]);
+            $content->layout = [];
             $content->last_editor_id = $user->id;
             $content->last_editor_name = $user->name;
             $content->last_changed_at = now();
+            $content->save();
+            $content->layout = $images->copyLayout(array_merge($this->layout, ['elements' => array_values($this->elements)]), $source->id, $content->id);
             $content->save();
             $content->users()->attach($user->id);
 
@@ -364,10 +429,19 @@ new #[Title('Content editor')] class extends Component
         $userId = Auth::id();
         abort_unless(is_string($userId), 403);
 
-        $png = $renderer->render(array_values($this->elements), $this->baseWidth, $this->baseHeight, $this->contentRotation, language: $content->language);
+        $editorPreviewToken = $this->renderedPreviewToken;
+        $editorPreviewSignature = $this->previewSignature;
+        $editorPreviewMissingImages = $this->previewHasMissingImages;
+        $editorPreviewWarnings = $this->previewWarnings;
+        $this->resetErrorBag('preview');
+        $png = $renderer->render(array_values($this->elements), $this->baseWidth, $this->baseHeight, $this->contentRotation, language: $content->language, contentId: $content->id);
+        if ($renderer->imageWarnings() !== []) {
+            $this->addError('preview', implode(' ', $renderer->imageWarnings()));
+        }
         $imageToken = $previewImages->put($content->id, $userId, $png);
         $this->renderedPreviewToken = $imageToken;
         $this->previewSignature = $this->elementsSignature();
+        $this->previewHasMissingImages = $renderer->hasMissingImages();
 
         session()->flash('content-layout-preview-'.$this->contentId, [
             'width' => $this->baseWidth,
@@ -377,9 +451,45 @@ new #[Title('Content editor')] class extends Component
             'elements' => array_values($this->elements),
             'newContentName' => $this->newContentName,
             'loadedVersion' => $this->loadedVersion,
+            'missingImages' => $this->previewHasMissingImages,
+            'editorPreviewToken' => $editorPreviewToken,
+            'editorPreviewSignature' => $editorPreviewSignature,
+            'editorPreviewMissingImages' => $editorPreviewMissingImages,
+            'editorPreviewWarnings' => $editorPreviewWarnings,
+            'imageChangeNotices' => $this->imageChangeNotices,
         ]);
 
         return $this->redirect(route('contents.preview', $this->contentId), navigate: true);
+    }
+
+    private function useImageUpload(int $index, ContentImages $images): void
+    {
+        $content = $this->authorizeEditor();
+        abort_unless(isset($this->elements[$index]) && $this->elements[$index]['type'] === 'image', 404);
+        abort_unless(is_array($this->elements[$index]['settings'] ?? null), 422);
+        $this->validate(["imageUploads.$index" => ['required', 'file', 'max:'.(int) ceil(config()->integer('images.max_bytes') / 1024)]]);
+        $file = $this->imageUploads[$index];
+        abort_unless($file instanceof TemporaryUploadedFile, 422);
+        $bytes = $file->get();
+        if (! is_string($bytes)) {
+            $this->addError("imageUploads.$index", __('The uploaded image could not be read.'));
+
+            return;
+        }
+        try {
+            $png = $images->normalize($bytes, $content->base_width, $content->base_height);
+            $path = $images->store($content->id, $png);
+        } catch (\RuntimeException $exception) {
+            $this->addError("imageUploads.$index", $exception->getMessage());
+
+            return;
+        }
+        $this->elements[$index]['settings']['asset'] = $path;
+        $this->elements[$index]['settings']['source_type'] = 'upload';
+        unset($this->imageUploads[$index]);
+        $this->imageChangeNotices[$index] = 'uploaded';
+        $this->resetErrorBag('preview');
+        $this->previewSignature = null;
     }
 
     private function persistLayout(): mixed
@@ -423,6 +533,7 @@ new #[Title('Content editor')] class extends Component
 
         $this->loadedVersion = $this->contentVersion($content);
         $this->originalElementsSignature = $this->elementsSignature();
+        $this->imageChangeNotices = [];
         $this->showNavigationConfirmation = false;
         $this->pendingNavigation = null;
         $this->dispatch('content-editor-state', dirty: $this->hasUnsavedChanges());
@@ -437,6 +548,32 @@ new #[Title('Content editor')] class extends Component
         return is_array($parts) && isset($parts['path']) && str_starts_with($parts['path'], '/') && ! isset($parts['scheme']) && ! isset($parts['host']) && ! str_contains($destination, '\\') && preg_match('/[\r\n]/', $destination) !== 1;
     }
 
+    private function swapImageUploads(int $first, int $second): void
+    {
+        $firstUpload = $this->imageUploads[$first] ?? null;
+        $secondUpload = $this->imageUploads[$second] ?? null;
+        unset($this->imageUploads[$first], $this->imageUploads[$second]);
+        if ($firstUpload !== null) {
+            $this->imageUploads[$second] = $firstUpload;
+        }
+        if ($secondUpload !== null) {
+            $this->imageUploads[$first] = $secondUpload;
+        }
+    }
+
+    private function swapImageChangeNotices(int $first, int $second): void
+    {
+        $firstNotice = $this->imageChangeNotices[$first] ?? null;
+        $secondNotice = $this->imageChangeNotices[$second] ?? null;
+        unset($this->imageChangeNotices[$first], $this->imageChangeNotices[$second]);
+        if ($firstNotice !== null) {
+            $this->imageChangeNotices[$second] = $firstNotice;
+        }
+        if ($secondNotice !== null) {
+            $this->imageChangeNotices[$first] = $secondNotice;
+        }
+    }
+
     private function restorePreviewDraft(mixed $draft): void
     {
         if ($draft === null) {
@@ -446,10 +583,23 @@ new #[Title('Content editor')] class extends Component
         abort_unless(is_array($draft) && is_int($draft['width'] ?? null) && $draft['width'] > 0 && is_int($draft['height'] ?? null) && $draft['height'] > 0 && is_array($draft['elements'] ?? null) && is_string($draft['imageToken'] ?? null) && is_string($draft['newContentName'] ?? null) && is_string($draft['loadedVersion'] ?? null), 422, 'Content preview draft is invalid.');
 
         $this->elements = $this->normalizeElements($draft['elements']);
-        $this->renderedPreviewToken = $draft['imageToken'];
+        $this->renderedPreviewToken = is_string($draft['editorPreviewToken'] ?? null) ? $draft['editorPreviewToken'] : null;
         $this->newContentName = $draft['newContentName'];
         $this->loadedVersion = $draft['loadedVersion'];
-        $this->previewSignature = $this->elementsSignature();
+        $this->previewSignature = is_string($draft['editorPreviewSignature'] ?? null) ? $draft['editorPreviewSignature'] : null;
+        $this->previewHasMissingImages = ($draft['editorPreviewMissingImages'] ?? false) === true;
+        $warnings = $draft['editorPreviewWarnings'] ?? [];
+        abort_unless(is_array($warnings) && array_is_list($warnings), 422, 'Editor preview warnings are invalid.');
+        foreach ($warnings as $warning) {
+            abort_unless(is_string($warning), 422, 'Editor preview warnings are invalid.');
+        }
+        $this->previewWarnings = $warnings;
+        $notices = $draft['imageChangeNotices'] ?? [];
+        abort_unless(is_array($notices), 422, 'Image change notices are invalid.');
+        foreach ($notices as $index => $notice) {
+            abort_unless(is_int($index) && in_array($notice, ['uploaded', 'removed'], true), 422, 'Image change notices are invalid.');
+        }
+        $this->imageChangeNotices = $notices;
     }
 
     /**
@@ -496,7 +646,7 @@ new #[Title('Content editor')] class extends Component
             'news' => ['source' => '', 'items' => 5],
             'weather' => ['location' => '', 'units' => 'metric'],
             'calendar' => ['source' => '', 'days' => 7],
-            'image' => ['asset' => '', 'mode' => 'contain'],
+            'image' => ['source_type' => 'upload', 'asset' => '', 'url' => '', 'mode' => 'contain'],
             'shape' => [
                 'shape' => 'rectangle',
                 'fill_type' => 'solid',
@@ -566,7 +716,9 @@ new #[Title('Content editor')] class extends Component
             'elements.*.settings.units' => ['nullable', 'string', Rule::in(['metric', 'imperial'])],
             'elements.*.settings.days' => ['nullable', 'integer', 'min:1', 'max:30'],
             'elements.*.settings.asset' => ['nullable', 'string', 'max:255'],
-            'elements.*.settings.mode' => ['nullable', 'string', Rule::in(['contain', 'cover', 'crop', 'fit'])],
+            'elements.*.settings.source_type' => ['nullable', 'string', Rule::in(['upload', 'url'])],
+            'elements.*.settings.url' => ['nullable', 'url:http,https', 'max:2048'],
+            'elements.*.settings.mode' => ['nullable', 'string', Rule::in(['fill', 'contain', 'cover', 'none'])],
             'elements.*.settings.icon' => ['nullable', 'string', 'max:100'],
             'elements.*.settings.value' => ['nullable', 'string', 'max:2000'],
             'elements.*.settings.chart_type' => ['nullable', 'string', Rule::in(['bar', 'line', 'pie'])],
@@ -686,6 +838,13 @@ new #[Title('Content editor')] class extends Component
                 unset($storedSettings['corner_radius']);
             }
             $normalized['settings'] = array_merge($this->defaultSettings($type), $storedSettings);
+            if ($type === 'image') {
+                $normalized['settings']['mode'] = match ($normalized['settings']['mode']) {
+                    'crop' => 'cover',
+                    'fit' => 'contain',
+                    default => $normalized['settings']['mode'],
+                };
+            }
             if ($type === 'icon' && $normalized['settings']['icon'] === 'home') {
                 $normalized['settings']['icon'] = 'house';
             }
@@ -764,8 +923,10 @@ new #[Title('Content editor')] class extends Component
 };
 ?>
 
-<section class="flex flex-col gap-6" x-data="{ editorDirty: @js($this->hasUnsavedChanges()), navigationApproved: false }" x-on:input="editorDirty = true; navigationApproved = false"
-    x-on:change="editorDirty = true; navigationApproved = false"
+<section class="flex flex-col gap-6" x-data="{ editorDirty: @js($this->hasUnsavedChanges()), navigationApproved: false, imageUploading: false }" x-on:input="editorDirty = true; navigationApproved = false"
+    x-on:change="editorDirty = true; navigationApproved = false" x-on:livewire-upload-start="imageUploading = true"
+    x-on:livewire-upload-finish="imageUploading = false" x-on:livewire-upload-error="imageUploading = false"
+    x-on:livewire-upload-cancel="imageUploading = false"
     x-on:click="
         const target = $event.target instanceof Element ? $event.target : null;
         navigationApproved = target !== null && target.closest('[data-navigation-approved]') !== null;
@@ -819,7 +980,7 @@ new #[Title('Content editor')] class extends Component
             <flux:button variant="outline" href="{{ route('contents.settings', $contentId) }}" wire:navigate>
                 {{ __('Settings') }}
             </flux:button>
-            <flux:button icon="check" wire:click="save"
+            <flux:button icon="check" wire:click="save" x-bind:disabled="imageUploading"
                 x-bind:class="editorDirty ? 'ring-2 ring-amber-500 ring-offset-2 dark:ring-amber-400' : ''">
                 {{ __('Save layout') }}
             </flux:button>
@@ -831,7 +992,7 @@ new #[Title('Content editor')] class extends Component
             <flux:callout.heading>{{ __('The content changed while you were editing.') }}</flux:callout.heading>
             <flux:callout.text>{{ $conflictMessage }}</flux:callout.text>
             <x-slot name="actions">
-                <flux:button size="sm" variant="outline" wire:click="reloadLatest"
+                <flux:button size="sm" variant="outline" wire:click="reloadLatest" x-bind:disabled="imageUploading"
                     wire:confirm="{{ __('Discard your unsaved changes and reload the latest version?') }}">
                     {{ __('Reload latest') }}
                 </flux:button>
@@ -842,6 +1003,13 @@ new #[Title('Content editor')] class extends Component
     @error('preview')
         <flux:callout variant="danger">{{ $message }}</flux:callout>
     @enderror
+    @if (!$errors->has('preview') && $this->isPreviewCurrent() && $previewWarnings !== [])
+        <flux:callout variant="warning">
+            @foreach ($previewWarnings as $warning)
+                <flux:callout.text>{{ $warning }}</flux:callout.text>
+            @endforeach
+        </flux:callout>
+    @endif
     @error('conflict')
         <flux:callout variant="warning">{{ $message }}</flux:callout>
     @enderror
@@ -860,30 +1028,36 @@ new #[Title('Content editor')] class extends Component
                         <div class="flex gap-1">
                             <flux:button size="sm" variant="ghost" icon="chevron-up"
                                 aria-label="{{ __('Move element up') }}"
-                                wire:click="moveElementUp({{ $index }})" :disabled="$index === 0"
+                                wire:click="moveElementUp({{ $index }})"
+                                x-bind:disabled="imageUploading || @js($index === 0)"
                                 data-editor-change="true" />
                             <flux:button size="sm" variant="ghost" icon="chevron-down"
                                 aria-label="{{ __('Move element down') }}"
                                 wire:click="moveElementDown({{ $index }})"
-                                :disabled="$index === count($elements) - 1" data-editor-change="true" />
+                                x-bind:disabled="imageUploading || @js($index === count($elements) - 1)"
+                                data-editor-change="true" />
                             <flux:button size="sm" variant="danger" icon="trash"
                                 aria-label="{{ __('Delete element') }}"
-                                wire:click="deleteElement({{ $index }})"
+                                wire:click="deleteElement({{ $index }})" x-bind:disabled="imageUploading"
                                 wire:confirm="{{ __('Delete this element?') }}" data-editor-change="true" />
                         </div>
                     </div>
 
-                    <div class="grid gap-4 sm:grid-cols-2">
-                        <flux:input wire:model="elements.{{ $index }}.name" label="{{ __('Element name') }}"
-                            required maxlength="150" />
-                        <flux:select label="{{ __('Type') }}"
-                            wire:change="changeElementType({{ $index }}, $event.target.value)">
-                            @foreach ($this->supportedElementTypes() as $type => $label)
-                                <flux:select.option :value="$type" :selected="$element['type'] === $type">
-                                    {{ __($label) }}
-                                </flux:select.option>
-                            @endforeach
-                        </flux:select>
+                    <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                        <div class="lg:col-span-2">
+                            <flux:input wire:model="elements.{{ $index }}.name"
+                                label="{{ __('Element name') }}" required maxlength="150" />
+                        </div>
+                        <div class="lg:col-span-2">
+                            <flux:select label="{{ __('Type') }}" x-bind:disabled="imageUploading"
+                                wire:change="changeElementType({{ $index }}, $event.target.value)">
+                                @foreach ($this->supportedElementTypes() as $type => $label)
+                                    <flux:select.option :value="$type" :selected="$element['type'] === $type">
+                                        {{ __($label) }}
+                                    </flux:select.option>
+                                @endforeach
+                            </flux:select>
+                        </div>
                     </div>
 
                     <div class="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -897,7 +1071,7 @@ new #[Title('Content editor')] class extends Component
                             label="{{ __('Height') }}" min="1" max="4000" />
                     </div>
 
-                    <div class="mt-4 grid gap-4 sm:grid-cols-4">
+                    <div class="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
                         <flux:select wire:model="elements.{{ $index }}.anchor" label="{{ __('Anchor') }}">
                             @foreach ($this->anchors() as $anchor => $label)
                                 <flux:select.option :value="$anchor">{{ __($label) }}</flux:select.option>
@@ -1001,7 +1175,7 @@ new #[Title('Content editor')] class extends Component
                             <flux:textarea wire:model="elements.{{ $index }}.settings.text"
                                 label="{{ __('Text') }}" maxlength="4000" />
                         @endif
-                    @elseif ($element['type'] !== 'shape')
+                    @elseif (!in_array($element['type'], ['shape', 'image'], true))
                         <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
                             <flux:input wire:model="elements.{{ $index }}.style.font_size" type="number"
                                 label="{{ __('Size') }}" min="1" max="512" />
@@ -1088,7 +1262,7 @@ new #[Title('Content editor')] class extends Component
                                         label="{{ __('Suffix') }}" maxlength="100" />
                                 </div>
                             @elseif ($element['type'] === 'news')
-                                <div class="grid gap-4 sm:grid-cols-2">
+                                <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
                                     <flux:input wire:model="elements.{{ $index }}.settings.source"
                                         label="{{ __('Data source key') }}" maxlength="150" />
                                     <flux:input wire:model="elements.{{ $index }}.settings.items"
@@ -1096,7 +1270,7 @@ new #[Title('Content editor')] class extends Component
                                         max="20" />
                                 </div>
                             @elseif ($element['type'] === 'weather')
-                                <div class="grid gap-4 sm:grid-cols-2">
+                                <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
                                     <flux:input wire:model="elements.{{ $index }}.settings.location"
                                         label="{{ __('Location') }}" maxlength="150" />
                                     <flux:select wire:model="elements.{{ $index }}.settings.units"
@@ -1107,7 +1281,7 @@ new #[Title('Content editor')] class extends Component
                                     </flux:select>
                                 </div>
                             @elseif ($element['type'] === 'calendar')
-                                <div class="grid gap-4 sm:grid-cols-2">
+                                <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
                                     <flux:input wire:model="elements.{{ $index }}.settings.source"
                                         label="{{ __('Calendar source key') }}" maxlength="150" />
                                     <flux:input wire:model="elements.{{ $index }}.settings.days"
@@ -1115,16 +1289,89 @@ new #[Title('Content editor')] class extends Component
                                         max="30" />
                                 </div>
                             @elseif ($element['type'] === 'image')
-                                <div class="grid gap-4 sm:grid-cols-2">
-                                    <flux:input wire:model="elements.{{ $index }}.settings.asset"
-                                        label="{{ __('Content asset path') }}" maxlength="255" />
-                                    <flux:select wire:model="elements.{{ $index }}.settings.mode"
+                                <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                                    <flux:select wire:model.live="elements.{{ $index }}.settings.mode"
                                         label="{{ __('Image display mode') }}">
+                                        <flux:select.option value="fill">{{ __('Fill') }}</flux:select.option>
                                         <flux:select.option value="contain">{{ __('Contain') }}</flux:select.option>
                                         <flux:select.option value="cover">{{ __('Cover') }}</flux:select.option>
-                                        <flux:select.option value="crop">{{ __('Crop') }}</flux:select.option>
-                                        <flux:select.option value="fit">{{ __('Fit') }}</flux:select.option>
+                                        <flux:select.option value="none">{{ __('None') }}</flux:select.option>
                                     </flux:select>
+                                    @if (($element['settings']['mode'] ?? 'contain') !== 'fill')
+                                        <flux:select wire:model="elements.{{ $index }}.style.align"
+                                            label="{{ __('Horizontal alignment') }}">
+                                            <flux:select.option value="left">{{ __('Left') }}
+                                            </flux:select.option>
+                                            <flux:select.option value="center">{{ __('Center') }}
+                                            </flux:select.option>
+                                            <flux:select.option value="right">{{ __('Right') }}
+                                            </flux:select.option>
+                                        </flux:select>
+                                        <flux:select wire:model="elements.{{ $index }}.style.vertical_align"
+                                            label="{{ __('Vertical alignment') }}">
+                                            <flux:select.option value="top">{{ __('Top') }}
+                                            </flux:select.option>
+                                            <flux:select.option value="middle">{{ __('Middle') }}
+                                            </flux:select.option>
+                                            <flux:select.option value="bottom">{{ __('Bottom') }}
+                                            </flux:select.option>
+                                        </flux:select>
+                                    @endif
+                                    <flux:select wire:model.live="elements.{{ $index }}.settings.source_type"
+                                        x-bind:disabled="imageUploading" label="{{ __('Image source') }}">
+                                        <flux:select.option value="upload">{{ __('Upload') }}</flux:select.option>
+                                        <flux:select.option value="url">{{ __('URL') }}</flux:select.option>
+                                    </flux:select>
+                                    <div class="contents"
+                                        wire:key="image-source-fields-{{ $index }}-{{ $element['settings']['source_type'] ?? 'upload' }}">
+                                        @if (($element['settings']['source_type'] ?? 'upload') === 'url')
+                                            <div class="col-span-full">
+                                                <flux:input wire:model="elements.{{ $index }}.settings.url"
+                                                    type="url" label="{{ __('Direct image URL') }}"
+                                                    maxlength="2048" />
+                                            </div>
+                                        @else
+                                            <div>
+                                                <flux:input type="file"
+                                                    wire:model="imageUploads.{{ $index }}"
+                                                    x-bind:disabled="imageUploading"
+                                                    wire:key="image-upload-{{ $index }}"
+                                                    x-on:livewire-upload-finish="$el.value = ''"
+                                                    x-on:livewire-upload-error="$el.value = ''"
+                                                    label="{{ __('Image upload') }}" accept="image/*" />
+                                                <flux:text wire:loading
+                                                    wire:target="imageUploads.{{ $index }}">
+                                                    {{ __('Uploading image...') }}
+                                                </flux:text>
+                                                <flux:error name="imageUploads.{{ $index }}" />
+                                            </div>
+                                            @if (is_string($element['settings']['asset'] ?? null) && $element['settings']['asset'] !== '')
+                                                <div>
+                                                    <flux:text>{{ __('Uploaded image') }}</flux:text>
+                                                    <img src="{{ route('contents.uploaded-image', ['content' => $contentId, 'asset' => basename($element['settings']['asset'], '.png')]) }}"
+                                                        alt="{{ __('Uploaded image') }}"
+                                                        class="h-20 w-20 rounded border border-zinc-200 object-contain dark:border-zinc-700" />
+                                                </div>
+                                            @endif
+                                            <div class="flex flex-col items-start gap-2">
+                                                @if (is_string($element['settings']['asset'] ?? null) && $element['settings']['asset'] !== '')
+                                                    <flux:button size="sm"
+                                                        wire:click="deleteImage({{ $index }})"
+                                                        x-bind:disabled="imageUploading">
+                                                        {{ __('Delete') }}
+                                                    </flux:button>
+                                                @endif
+                                                @if (($imageChangeNotices[$index] ?? null) === 'uploaded')
+                                                    <flux:text>
+                                                        {{ __('Save the layout to apply the uploaded image.') }}
+                                                    </flux:text>
+                                                @elseif (($imageChangeNotices[$index] ?? null) === 'removed')
+                                                    <flux:text>{{ __('Save the layout to apply removal.') }}
+                                                    </flux:text>
+                                                @endif
+                                            </div>
+                                        @endif
+                                    </div>
                                 </div>
                             @elseif ($element['type'] === 'shape')
                                 <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -1255,7 +1502,7 @@ new #[Title('Content editor')] class extends Component
                                     <flux:error name="elements.{{ $index }}.settings.icon" />
                                 </flux:field>
                             @elseif (in_array($element['type'], ['qr', 'barcode'], true))
-                                <div class="grid gap-4 sm:grid-cols-2">
+                                <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
                                     <flux:input wire:model="elements.{{ $index }}.settings.value"
                                         label="{{ __('Code value') }}" maxlength="2000" />
                                     @if ($element['type'] === 'barcode')
@@ -1267,7 +1514,7 @@ new #[Title('Content editor')] class extends Component
                                     @endif
                                 </div>
                             @elseif ($element['type'] === 'chart')
-                                <div class="grid gap-4 sm:grid-cols-2">
+                                <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
                                     <flux:select wire:model="elements.{{ $index }}.settings.chart_type"
                                         label="{{ __('Chart type') }}">
                                         <flux:select.option value="bar">{{ __('Bar') }}</flux:select.option>
@@ -1313,14 +1560,16 @@ new #[Title('Content editor')] class extends Component
                 @endif
 
                 <div class="mt-4 flex flex-wrap gap-3">
-                    <flux:button variant="outline" icon="eye" wire:click="preview">
+                    <flux:button variant="outline" icon="eye" wire:click="preview"
+                        x-bind:disabled="imageUploading">
                         {{ __('Preview') }}
                     </flux:button>
-                    <flux:button variant="outline" icon="eye" wire:click="preview(true)">
+                    <flux:button variant="outline" icon="eye" wire:click="preview(true)"
+                        x-bind:disabled="imageUploading">
                         {{ __('Preview with border') }}
                     </flux:button>
                     <flux:button variant="outline" icon="eye" wire:click="openFinalView"
-                        data-navigation-approved="true">
+                        x-bind:disabled="imageUploading" data-navigation-approved="true">
                         {{ __('Final preview') }}
                     </flux:button>
                 </div>
@@ -1333,7 +1582,8 @@ new #[Title('Content editor')] class extends Component
                         class="mt-4 flex flex-col gap-4">
                         <flux:input wire:model="newContentName" label="{{ __('New content name') }}" required
                             maxlength="150" />
-                        <flux:button type="submit" variant="outline" :disabled="! $this->isPreviewCurrent()">
+                        <flux:button type="submit" variant="outline"
+                            x-bind:disabled="imageUploading || @js(!$this->isPreviewCurrent())">
                             {{ __('Create copy') }}
                         </flux:button>
                     </form>
