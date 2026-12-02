@@ -2,6 +2,7 @@
 
 use App\Models\Content;
 use App\Models\User;
+use App\Services\Epd2\BarcodePattern;
 use App\Services\Epd2\ContentImages;
 use App\Services\Epd2\ContentLayoutRenderer;
 use App\Services\Epd2\DateTimeFormats;
@@ -36,7 +37,7 @@ new #[Title('Content editor')] class extends Component
         'shape' => 'Shape',
         'icon' => 'Lucide icon',
         'qr' => 'QR code',
-        'barcode' => 'Barcode (not ready)',
+        'barcode' => 'Barcode',
         'chart' => 'Chart (not ready)',
     ];
 
@@ -683,7 +684,7 @@ new #[Title('Content editor')] class extends Component
             ],
             'icon' => ['icon' => 'house'],
             'qr' => ['value' => '', 'qr_type' => 'text', 'qr_data' => ['security' => 'WPA', 'hidden' => false], 'color' => '#000000', 'inverted' => false],
-            'barcode' => ['value' => '', 'format' => 'code128'],
+            'barcode' => ['value' => '', 'format' => 'code128', 'show_text' => true],
             'chart' => ['chart_type' => 'bar', 'data' => '1,2,3'],
             default => [],
         };
@@ -700,6 +701,27 @@ new #[Title('Content editor')] class extends Component
         $this->validate($this->elementRules());
         $errors = [];
         foreach ($this->elements as $index => $element) {
+            if (($element['type'] ?? null) === 'barcode') {
+                $settings = $element['settings'] ?? null;
+                $width = $element['width'] ?? null;
+                abort_unless(is_array($settings) && is_numeric($width), 422, 'Invalid barcode element.');
+
+                try {
+                    $value = $settings['value'] ?? '';
+                    $format = $settings['format'] ?? 'code128';
+                    throw_unless(is_string($value) && is_string($format), RuntimeException::class, 'Invalid barcode element.');
+                    $modules = BarcodePattern::encode($value, $format);
+                    if ($modules !== '' && strlen($modules) > (int) $width) {
+                        $errors["elements.$index.settings.value"] = [__('The barcode does not fit within its element. Increase its width.')];
+                    }
+                } catch (ValidationException $exception) {
+                    foreach ($exception->errors() as $field => $messages) {
+                        $errors["elements.$index.settings.$field"] = $messages;
+                    }
+                }
+
+                continue;
+            }
             if (($element['type'] ?? null) !== 'qr') {
                 continue;
             }
@@ -762,7 +784,7 @@ new #[Title('Content editor')] class extends Component
             'elements.*.style.max_lines' => ['nullable', 'integer', 'min:1', 'max:100'],
             'elements.*.settings' => ['required', 'array'],
             'elements.*.settings.text' => ['nullable', 'string', 'max:4000'],
-            'elements.*.settings.format' => ['nullable', 'string', Rule::in(['weekday', 'date', 'time', 'datetime', 'ean13', 'code128'])],
+            'elements.*.settings.format' => ['nullable', 'string', Rule::in(['weekday', 'date', 'time', 'datetime', 'ean', 'ean13', 'code128'])],
             'elements.*.settings.prefix' => ['nullable', 'string', 'max:100'],
             'elements.*.settings.suffix' => ['nullable', 'string', 'max:100'],
             'elements.*.settings.source' => ['nullable', 'string', 'max:150'],
@@ -801,6 +823,11 @@ new #[Title('Content editor')] class extends Component
                         );
                     }
                 };
+            }
+
+            if (($element['type'] ?? null) === 'barcode') {
+                $rules["elements.$index.settings.format"] = ['required', 'string', Rule::in(['code128', 'ean'])];
+                $rules["elements.$index.settings.show_text"] = ['required', 'boolean'];
             }
 
             if (($element['type'] ?? null) === 'shape') {
@@ -907,6 +934,9 @@ new #[Title('Content editor')] class extends Component
                 unset($storedSettings['corner_radius']);
             }
             $normalized['settings'] = array_merge($this->defaultSettings($type), $storedSettings);
+            if ($type === 'barcode' && $normalized['settings']['format'] === 'ean13') {
+                $normalized['settings']['format'] = 'ean';
+            }
             if ($type === 'image') {
                 $normalized['settings']['mode'] = match ($normalized['settings']['mode']) {
                     'crop' => 'cover',
@@ -1244,7 +1274,7 @@ new #[Title('Content editor')] class extends Component
                             <flux:textarea wire:model="elements.{{ $index }}.settings.text"
                                 label="{{ __('Text') }}" maxlength="4000" />
                         @endif
-                    @elseif (!in_array($element['type'], ['shape', 'image', 'qr'], true))
+                    @elseif (!in_array($element['type'], ['shape', 'image', 'qr', 'barcode'], true))
                         <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
                             <flux:input wire:model="elements.{{ $index }}.style.font_size" type="number"
                                 label="{{ __('Size') }}" min="1" max="512" />
@@ -1734,12 +1764,46 @@ new #[Title('Content editor')] class extends Component
                             @elseif ($element['type'] === 'barcode')
                                 <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
                                     <flux:input wire:model="elements.{{ $index }}.settings.value"
-                                        label="{{ __('Code value') }}" maxlength="2000" />
+                                        label="{{ __('Barcode value') }}" maxlength="2000" />
                                     <flux:select wire:model="elements.{{ $index }}.settings.format"
                                         label="{{ __('Barcode format') }}">
                                         <flux:select.option value="code128">Code 128</flux:select.option>
-                                        <flux:select.option value="ean13">EAN-13</flux:select.option>
+                                        <flux:select.option value="ean">EAN</flux:select.option>
                                     </flux:select>
+                                    <flux:error name="elements.{{ $index }}.settings.value" />
+                                    <flux:error name="elements.{{ $index }}.settings.format" />
+                                    <flux:field>
+                                        <flux:label>{{ __('Color (HEX)') }}</flux:label>
+                                        <flux:input.group>
+                                            <flux:input wire:model="elements.{{ $index }}.style.color"
+                                                placeholder="#000000" />
+                                            <flux:dropdown position="bottom" align="end">
+                                                <flux:button type="button" variant="outline" icon="chevron-down"
+                                                    aria-label="{{ __('Choose logical color') }}"
+                                                    title="{{ __('Choose logical color') }}" />
+                                                <flux:menu>
+                                                    @foreach ($this->logicalColors() as $color => $colorLabel)
+                                                        <flux:menu.item as="button" type="button"
+                                                            wire:click="setLogicalColor({{ $index }}, '{{ $color }}')"
+                                                            data-editor-change="true">
+                                                            {{ $colorLabel }}
+                                                        </flux:menu.item>
+                                                    @endforeach
+                                                </flux:menu>
+                                            </flux:dropdown>
+                                        </flux:input.group>
+                                        <flux:error name="elements.{{ $index }}.style.color" />
+                                    </flux:field>
+                                    <div class="self-center">
+                                        <flux:checkbox wire:model="elements.{{ $index }}.settings.show_text"
+                                            label="{{ __('Show human-readable text') }}" />
+                                        <flux:error name="elements.{{ $index }}.settings.show_text" />
+                                    </div>
+                                    <div class="col-span-full">
+                                        <flux:text>
+                                            {{ __('EAN accepts 7 or 8 digits for EAN-8, or 12 or 13 digits for EAN-13. Missing check digits are added automatically. Code 128 supports printable ASCII characters.') }}
+                                        </flux:text>
+                                    </div>
                                 </div>
                             @elseif ($element['type'] === 'chart')
                                 <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">

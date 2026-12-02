@@ -278,6 +278,80 @@ test('content editor previews and saves QR code elements', function (): void {
         ->and($content->layout['elements'][0]['settings']['value'])->toBe('https://example.test/display');
 });
 
+test('content editor previews and saves barcode elements', function (): void {
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    $content->users()->attach($user);
+
+    Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->call('addElement')
+        ->call('changeElementType', 0, 'barcode')
+        ->set('elements.0.settings.value', '400638133393')
+        ->set('elements.0.settings.format', 'ean')
+        ->set('elements.0.style.color', '#1267AB')
+        ->assertSee(__('Barcode value'))
+        ->assertSee(__('Color (HEX)'))
+        ->assertDontSee(__('Size'))
+        ->assertDontSee(__('Horizontal alignment'))
+        ->assertDontSee(__('Bold'))
+        ->assertDontSee(__('Italic'))
+        ->assertSet('elements.0.settings.show_text', true)
+        ->set('elements.0.settings.show_text', false)
+        ->call('preview')
+        ->assertHasNoErrors()
+        ->call('save')
+        ->assertHasNoErrors()
+        ->assertNoRedirect();
+
+    expect($content->refresh()->layout['elements'][0]['type'])->toBe('barcode')
+        ->and($content->layout['elements'][0]['settings']['value'])->toBe('400638133393')
+        ->and($content->layout['elements'][0]['settings']['format'])->toBe('ean')
+        ->and($content->layout['elements'][0]['style']['color'])->toBe('#1267AB')
+        ->and($content->layout['elements'][0]['settings']['show_text'])->toBeFalse();
+});
+
+test('content editor rejects invalid barcode values and values that do not fit', function (string $value, string $format, int $width, string $field): void {
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    $content->users()->attach($user);
+
+    Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->call('addElement')
+        ->call('changeElementType', 0, 'barcode')
+        ->set('elements.0.width', $width)
+        ->set('elements.0.settings.value', $value)
+        ->set('elements.0.settings.format', $format)
+        ->call('preview')
+        ->assertHasErrors(["elements.0.settings.$field"]);
+
+    expect($content->refresh()->layout['elements'])->toBe([]);
+})->with([
+    'invalid EAN check digit' => ['4006381333932', 'ean', 160, 'value'],
+    'invalid EAN-8 check digit' => ['96385075', 'ean', 160, 'value'],
+    'unsupported Code 128 character' => ["bad\nvalue", 'code128', 160, 'value'],
+    'too narrow for Code 128' => ['12345', 'code128', 60, 'value'],
+]);
+
+test('content editor converts the previous EAN-13 setting to EAN', function (): void {
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['layout' => ['elements' => [[
+        'type' => 'barcode',
+        'width' => 160,
+        'height' => 48,
+        'settings' => ['value' => '400638133393', 'format' => 'ean13'],
+    ]]]]);
+    $content->users()->attach($user);
+
+    Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->assertSet('elements.0.settings.format', 'ean')
+        ->assertSet('elements.0.settings.show_text', true)
+        ->call('preview')
+        ->assertHasNoErrors();
+});
+
 test('content editor rejects QR code content above the UTF-8 byte limit', function (): void {
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create(['layout' => ['elements' => []]]);

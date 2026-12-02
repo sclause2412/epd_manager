@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use App\Services\Epd2\BarcodePattern;
 use App\Services\Epd2\ContentImages;
 use App\Services\Epd2\ContentLayoutRenderer;
 use App\Services\Epd2\InterventionRasterPainter;
@@ -167,6 +168,165 @@ test('QR codes that cannot fit in their element fail explicitly', function (): v
         'settings' => ['value' => 'hello'],
     ]], 20, 20))
         ->toThrow(RuntimeException::class, 'The QR code does not fit within its element.');
+});
+
+test('barcode patterns encode Code 128, EAN-8, and EAN-13 with quiet zones', function (): void {
+    $code128 = BarcodePattern::encode('A', 'code128');
+    $ean13 = BarcodePattern::encode('400638133393', 'ean');
+    $ean8 = BarcodePattern::encode('9638507', 'ean');
+
+    expect($code128)->toBe(
+        str_repeat('0', 10)
+        .'11010010000'
+        .'10100011000'
+        .'10001011000'
+        .'1100011101011'
+        .str_repeat('0', 10),
+    )->and(strlen($ean13))->toBe(117)
+        ->and($ean13)->toStartWith(str_repeat('0', 11).'101')
+        ->and($ean13)->toEndWith('101'.str_repeat('0', 11))
+        ->and(BarcodePattern::encode('4006381333931', 'ean'))->toBe($ean13)
+        ->and(BarcodePattern::encode('4006381333931', 'ean13'))->toBe($ean13);
+    expect(strlen($ean8))->toBe(81)
+        ->and($ean8)->toStartWith(str_repeat('0', 7).'101')
+        ->and($ean8)->toEndWith('101'.str_repeat('0', 7))
+        ->and(BarcodePattern::humanReadableValue('9638507', 'ean'))->toBe('96385074')
+        ->and(BarcodePattern::encode('96385074', 'ean'))->toBe($ean8);
+});
+
+test('empty barcode values produce no pattern or guard bars', function (): void {
+    expect(BarcodePattern::encode('', 'ean'))->toBe('')
+        ->and(BarcodePattern::humanReadableValue('', 'code128'))->toBe('')
+        ->and(BarcodePattern::guardRanges('', 'ean'))->toBe([]);
+});
+
+test('barcode values longer than 2000 bytes are rejected', function (): void {
+    expect(fn () => BarcodePattern::humanReadableValue(str_repeat('A', 2001), 'code128'))
+        ->toThrow(ValidationException::class);
+});
+
+test('empty barcode elements leave underlying content unchanged', function (): void {
+    $renderer = resolve(ContentLayoutRenderer::class);
+    $shape = ['type' => 'shape', 'width' => 40, 'height' => 40, 'settings' => ['fill_color' => '#FF0000', 'stroke_width' => 0]];
+    $emptyBarcode = ['type' => 'barcode', 'width' => 40, 'height' => 40, 'settings' => ['value' => '', 'format' => 'ean']];
+    $original = $renderer->render([$shape], 40, 40);
+
+    expect($renderer->render([$shape, $emptyBarcode], 40, 40))->toBe($original);
+});
+
+test('barcodes render sharp bars centered inside a white quiet zone', function (): void {
+    $image = resolve(ImageManagerInterface::class)->decodeBinary(resolve(ContentLayoutRenderer::class)->render([[
+        'type' => 'barcode',
+        'width' => 140,
+        'height' => 20,
+        'settings' => ['value' => 'A', 'format' => 'code128'],
+    ]], 140, 20));
+
+    expect($image->colorAt(0, 0)->toHex())->toBe('ffffff')
+        ->and($image->colorAt(23, 10)->toHex())->toBe('ffffff')
+        ->and($image->colorAt(24, 10)->toHex())->toBe('000000')
+        ->and($image->colorAt(28, 10)->toHex())->toBe('ffffff');
+});
+
+test('EAN guard bars extend beyond data bars and use the selected color', function (): void {
+    $image = resolve(ImageManagerInterface::class)->decodeBinary(resolve(ContentLayoutRenderer::class)->render([[
+        'type' => 'barcode',
+        'width' => 234,
+        'height' => 60,
+        'style' => ['color' => '#1267AB'],
+        'settings' => ['value' => '400638133393', 'format' => 'ean', 'show_text' => false],
+    ]], 234, 60));
+
+    expect($image->colorAt(22, 55)->toHex())->toBe('1267ab')
+        ->and($image->colorAt(114, 55)->toHex())->toBe('1267ab')
+        ->and($image->colorAt(206, 55)->toHex())->toBe('1267ab')
+        ->and($image->colorAt(34, 55)->toHex())->toBe('ffffff');
+});
+
+test('barcodes reject invalid values and formats', function (string $value, string $format, string $field): void {
+    try {
+        BarcodePattern::encode($value, $format);
+        $this->fail('Invalid barcode input was accepted.');
+    } catch (ValidationException $exception) {
+        expect($exception->errors())->toHaveKey($field);
+    }
+})->with([
+    'EAN with invalid EAN-13 check digit' => ['4006381333932', 'ean', 'value'],
+    'EAN with invalid EAN-8 check digit' => ['96385075', 'ean', 'value'],
+    'EAN with non-digits' => ['40063813339a', 'ean', 'value'],
+    'Code 128 with a control character' => ["bad\nvalue", 'code128', 'value'],
+    'unsupported format' => ['12345', 'unknown', 'format'],
+]);
+
+test('barcodes that cannot fit in their element fail explicitly', function (): void {
+    expect(fn () => resolve(ContentLayoutRenderer::class)->render([[
+        'type' => 'barcode',
+        'width' => 20,
+        'height' => 12,
+        'settings' => ['value' => '12345', 'format' => 'code128'],
+    ]], 20, 12))->toThrow(RuntimeException::class, 'The barcode does not fit within its element.');
+});
+
+test('EAN text sits below regular bars while guard bars extend into its gaps', function (): void {
+    $renderer = resolve(ContentLayoutRenderer::class);
+    $element = [
+        'type' => 'barcode',
+        'width' => 234,
+        'height' => 60,
+        'style' => ['color' => '#1267AB'],
+        'settings' => ['value' => '400638133393', 'format' => 'ean', 'show_text' => true],
+    ];
+    $withText = resolve(ImageManagerInterface::class)->decodeBinary($renderer->render([$element], 234, 60));
+    $element['settings']['show_text'] = false;
+    $withoutText = resolve(ImageManagerInterface::class)->decodeBinary($renderer->render([$element], 234, 60));
+    $labelHasInk = false;
+    $leadingDigitHasInk = false;
+    $blackTextHasInk = false;
+    $hiddenLeadingDigitHasInk = false;
+    for ($y = 49; $y < 60; $y++) {
+        for ($x = 0; $x < 234; $x++) {
+            $color = $withText->colorAt($x, $y)->toHex();
+            if ($color !== 'ffffff') {
+                $labelHasInk = true;
+                $leadingDigitHasInk = $leadingDigitHasInk || $x < 22;
+            }
+            $blackTextHasInk = $blackTextHasInk || $color === '000000';
+            if ($x < 22) {
+                $hiddenLeadingDigitHasInk = $hiddenLeadingDigitHasInk || $withoutText->colorAt($x, $y)->toHex() !== 'ffffff';
+            }
+        }
+    }
+
+    expect($withText->colorAt(34, 44)->toHex())->toBe('1267ab')
+        ->and($withText->colorAt(34, 45)->toHex())->toBe('ffffff')
+        ->and($withText->colorAt(22, 53)->toHex())->toBe('1267ab')
+        ->and($withText->colorAt(114, 53)->toHex())->toBe('1267ab')
+        ->and($withText->colorAt(206, 53)->toHex())->toBe('1267ab')
+        ->and($withText->colorAt(22, 54)->toHex())->toBe('ffffff')
+        ->and($withText->colorAt(114, 54)->toHex())->toBe('ffffff')
+        ->and($withText->colorAt(206, 54)->toHex())->toBe('ffffff')
+        ->and($labelHasInk)->toBeTrue()
+        ->and($leadingDigitHasInk)->toBeTrue()
+        ->and($blackTextHasInk)->toBeFalse()
+        ->and($hiddenLeadingDigitHasInk)->toBeFalse();
+});
+
+test('EAN-8 digits render below the two bar groups', function (): void {
+    $image = resolve(ImageManagerInterface::class)->decodeBinary(resolve(ContentLayoutRenderer::class)->render([[
+        'type' => 'barcode',
+        'width' => 162,
+        'height' => 60,
+        'style' => ['color' => '#1267AB'],
+        'settings' => ['value' => '9638507', 'format' => 'ean', 'show_text' => true],
+    ]], 162, 60));
+    $labelHasInk = false;
+    for ($y = 49; $y < 60; $y++) {
+        for ($x = 0; $x < 162; $x++) {
+            $labelHasInk = $labelHasInk || $image->colorAt($x, $y)->toHex() === '1267ab';
+        }
+    }
+
+    expect($labelHasInk)->toBeTrue();
 });
 
 test('image display modes render and align the image inside its element', function (string $mode, string $horizontal, string $vertical, string $topLeft, string $bottomRight): void {
@@ -813,7 +973,7 @@ test('content previews render wrapped and domain-specific text elements', functi
         ['type' => 'image', 'width' => 60, 'height' => 12],
         ['type' => 'icon', 'width' => 60, 'height' => 12, 'settings' => ['icon' => 'sun']],
         ['type' => 'qr', 'width' => 60, 'height' => 60, 'settings' => ['value' => 'https://example.test']],
-        ['type' => 'barcode', 'width' => 60, 'height' => 12, 'settings' => ['value' => '12345']],
+        ['type' => 'barcode', 'width' => 120, 'height' => 12, 'settings' => ['value' => '12345']],
         ['type' => 'chart', 'width' => 60, 'height' => 12, 'settings' => ['chart_type' => 'line']],
         ['type' => 'custom', 'width' => 60, 'height' => 12],
         ['type' => 'text', 'enabled' => false, 'settings' => ['text' => 'disabled']],
