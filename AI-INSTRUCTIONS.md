@@ -1643,9 +1643,11 @@ Unknown display colors.
     Admin settings as specified. Do not make security rate limits
     Admin-configurable where this document says they are fixed in code.
 -   Use `APP_TIMEZONE` with default `Europe/Vienna`.
--   Root `README.md` must document prerequisites, installation,
-    environment configuration, local development, tests, and important
-    architecture.
+-   Root `README.md` must briefly describe the project, its currently
+    available features, production prerequisites and installation, and
+    essential display API information. Link to the documentation index
+    for technical details, local development, and tests rather than
+    documenting internal implementation details in the README.
 -   Maintain technical documentation for modules, rendering pipeline,
     display protocol integration, queues, external data sources,
     permissions, and security flows.

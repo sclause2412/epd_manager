@@ -1,0 +1,50 @@
+# Development
+
+Follow [CONTRIBUTING.md](../CONTRIBUTING.md) for the development setup and
+contribution workflow. When using DDEV, follow [DDEV.md](../DDEV.md): its
+container commands take precedence over host commands below.
+
+The application uses PHP 8.4, Laravel 13, Livewire 4, Flux UI, Tailwind CSS 4,
+Vite, and Pest 5. The example configuration uses SQLite by default; MySQL or
+MariaDB can also be configured for development. The test configuration uses
+in-memory SQLite. Eloquent models, including users, use ULIDs; foreign-key
+column types must match the referenced ULIDs.
+
+For local development, `composer run dev` starts the development services.
+Alternatively, run these in separate terminals:
+
+```bash
+php artisan serve
+npm run dev
+php artisan schedule:work
+```
+
+`php artisan migrate --seed` runs the configured seeders. The seeder creates
+example accounts with predictable credentials and resets their passwords on
+subsequent runs; use it only in a disposable development environment.
+
+## Web routes
+
+- `/` — welcome page
+- `/dashboard` — authenticated, verified dashboard
+- `/login` and `/register` — authentication and registration
+- `/settings/profile`, `/settings/appearance`, `/settings/security` — profile,
+  appearance, and security settings
+- `/contents` — content overview for authorized users
+- `/contents/{content}/editor` — edit content elements
+- `/contents/{content}/settings` — content settings
+- `/setup` — setup overview for assigned contents
+
+## Checks
+
+```bash
+php artisan test --compact
+php artisan test --compact --filter SomeTestName
+composer lint
+composer test
+```
+
+`composer lint` formats and refactors using the configured tools.
+`composer test` runs the configured quality checks and test suite.
+If frontend changes do not appear, run `npm run dev` or rebuild with
+`npm run build`.

@@ -17,6 +17,9 @@ Thank you for contributing to this project. Please follow the guidelines below w
 
 ## Development Setup
 
+When using DDEV, follow [DDEV.md](DDEV.md); its container commands take
+precedence over the host commands below.
+
 ```bash
 # Clone the project
 git clone <repository URL>
@@ -29,7 +32,8 @@ composer install
 cp .env.example .env
 php artisan key:generate
 
-# Run database migrations
+# Prepare the default SQLite database and run migrations
+touch database/database.sqlite
 php artisan migrate
 
 # Generate IDE helper files (optional)
@@ -39,6 +43,9 @@ composer run ide-helper
 npm ci
 npm run build
 ```
+
+For MySQL or MariaDB, configure the `DB_*` values in `.env` and create the
+database instead of preparing the SQLite file.
 
 To start the development stack (application server, queue worker, and Vite):
 
@@ -67,11 +74,14 @@ xdebug.mode = coverage
 Create a feature or fix branch from the project's default branch:
 
 ```bash
+git checkout main
 git checkout -b feature/your-feature-name
+# Or, for a fix:
 git checkout -b fix/short-description
 ```
 
-Open a pull request when the changes are ready, and follow the repository's configured review and merge requirements.
+Open a pull request against `main` when the changes are ready, and
+follow the repository's configured review and merge requirements.
 
 ## Commit Messages
 
