@@ -255,6 +255,208 @@ test('content editor previews and saves form-based elements', function (): void 
         ->and($content->layout['elements'][0]['x'])->toBe(24);
 });
 
+test('content editor previews and saves QR code elements', function (): void {
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    $content->users()->attach($user);
+
+    Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->call('addElement')
+        ->call('changeElementType', 0, 'qr')
+        ->assertSet('elements.0.width', 160)
+        ->assertSet('elements.0.height', 160)
+        ->set('elements.0.settings.value', 'https://example.test/display')
+        ->assertSee(__('QR code value'))
+        ->call('preview')
+        ->assertHasNoErrors()
+        ->call('save')
+        ->assertHasNoErrors()
+        ->assertNoRedirect();
+
+    expect($content->refresh()->layout['elements'][0]['type'])->toBe('qr')
+        ->and($content->layout['elements'][0]['settings']['value'])->toBe('https://example.test/display');
+});
+
+test('content editor rejects QR code content above the UTF-8 byte limit', function (): void {
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    $content->users()->attach($user);
+
+    Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->call('addElement')
+        ->call('changeElementType', 0, 'qr')
+        ->set('elements.0.settings.value', str_repeat('é', 1001))
+        ->call('save')
+        ->assertHasErrors(['elements.0.settings.value'])
+        ->assertSee('QR code content must be valid UTF-8 and no more than 2000 bytes.');
+
+    expect($content->refresh()->layout['elements'])->toBe([]);
+});
+
+test('content editor previews and saves QR color and inversion', function (): void {
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    $content->users()->attach($user);
+
+    Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->call('addElement')
+        ->call('changeElementType', 0, 'qr')
+        ->assertSet('elements.0.settings.color', '#000000')
+        ->assertSet('elements.0.settings.inverted', false)
+        ->assertSee(__('Color (HEX)'))
+        ->assertSee(__('Inverted'))
+        ->assertSee(__('Colored or inverted QR codes may not be readable by every scanner. Ensure sufficient contrast and test the code.'))
+        ->call('setQrColor', 0, 'red')
+        ->assertSet('elements.0.settings.color', '#FF0000')
+        ->set('elements.0.settings.color', '#1267AB')
+        ->set('elements.0.settings.inverted', true)
+        ->set('elements.0.settings.value', 'hello')
+        ->call('preview')
+        ->assertHasNoErrors()
+        ->call('save')
+        ->assertHasNoErrors();
+
+    expect($content->refresh()->layout['elements'][0]['settings'])
+        ->toMatchArray(['color' => '#1267AB', 'inverted' => true]);
+
+    Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->assertSet('elements.0.settings.color', '#1267AB')
+        ->assertSet('elements.0.settings.inverted', true);
+});
+
+test('content editor rejects invalid QR appearance settings', function (string $field, mixed $value): void {
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    $content->users()->attach($user);
+
+    Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->call('addElement')
+        ->call('changeElementType', 0, 'qr')
+        ->set("elements.0.settings.$field", $value)
+        ->call('save')
+        ->assertHasErrors(["elements.0.settings.$field"]);
+
+    expect($content->refresh()->layout['elements'])->toBe([]);
+})->with([
+    'invalid color' => ['color', 'not-a-color'],
+    'invalid inversion' => ['inverted', 'invalid'],
+]);
+
+test('content editor validates structured QR data', function (string $type, array $data, string $field): void {
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    $content->users()->attach($user);
+
+    Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->call('addElement')
+        ->call('changeElementType', 0, 'qr')
+        ->set('elements.0.settings.qr_type', $type)
+        ->set('elements.0.settings.qr_data', $data)
+        ->call('preview')
+        ->assertHasErrors(["elements.0.settings.$field"]);
+
+    expect($content->refresh()->layout['elements'])->toBe([]);
+})->with([
+    'invalid URL' => ['url', ['url' => 'not a URL'], 'qr_data.url'],
+    'invalid phone' => ['call', ['phone' => 'abc'], 'qr_data.phone'],
+    'invalid coordinates' => ['geo', ['latitude' => '91', 'longitude' => '0'], 'qr_data.latitude'],
+    'missing name' => ['vcard', [], 'qr_data.first_name'],
+    'invalid event order' => ['event', ['title' => 'Meeting', 'start' => '2026-12-02T10:00', 'end' => '2026-12-02T09:00'], 'qr_data.end'],
+    'missing Wi-Fi password' => ['wifi', ['ssid' => 'Home', 'security' => 'WPA', 'hidden' => false], 'qr_data.password'],
+    'Wi-Fi network name exceeds 32 bytes' => ['wifi', ['ssid' => str_repeat('é', 17), 'security' => 'nopass', 'hidden' => false], 'qr_data.ssid'],
+    'invalid type' => ['unknown', [], 'qr_type'],
+    'payload too long' => ['event', ['title' => 'Meeting', 'start' => '2026-12-02T09:00', 'end' => '2026-12-02T10:00', 'description' => str_repeat('a', 1980)], 'qr_type'],
+]);
+
+test('content editor previews and saves a structured QR code', function (): void {
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    $content->users()->attach($user);
+
+    Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->call('addElement')
+        ->call('changeElementType', 0, 'qr')
+        ->set('elements.0.settings.qr_type', 'wifi')
+        ->set('elements.0.settings.qr_data.ssid', 'Guest')
+        ->set('elements.0.settings.qr_data.security', 'nopass')
+        ->assertSee(__('Network name (SSID)'))
+        ->assertDontSee(__('Password'))
+        ->call('preview')
+        ->assertHasNoErrors()
+        ->call('save')
+        ->assertHasNoErrors();
+
+    expect($content->refresh()->layout['elements'][0]['settings']['qr_type'])->toBe('wifi')
+        ->and($content->layout['elements'][0]['settings']['qr_data']['ssid'])->toBe('Guest');
+});
+
+test('QR editor switches forms without losing entered values', function (): void {
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    $content->users()->attach($user);
+
+    Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->call('addElement')
+        ->call('changeElementType', 0, 'qr')
+        ->set('elements.0.settings.value', "First line\nSecond line")
+        ->set('elements.0.settings.qr_type', 'url')
+        ->assertSee(__('URL'))
+        ->set('elements.0.settings.qr_data.url', 'https://example.test')
+        ->set('elements.0.settings.qr_type', 'vcard')
+        ->assertSee(__('First name'))
+        ->set('elements.0.settings.qr_type', 'call')
+        ->assertSee(__('Phone number'))
+        ->set('elements.0.settings.qr_type', 'geo')
+        ->assertSee(__('Latitude'))
+        ->set('elements.0.settings.qr_type', 'event')
+        ->assertSee(__('Event title'))
+        ->set('elements.0.settings.qr_type', 'text')
+        ->assertSet('elements.0.settings.value', "First line\nSecond line")
+        ->set('elements.0.settings.qr_type', 'url')
+        ->assertSet('elements.0.settings.qr_data.url', 'https://example.test');
+});
+
+test('legacy QR text remains editable and renderable', function (): void {
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['layout' => ['elements' => [[
+        'type' => 'qr', 'width' => 160, 'height' => 160, 'settings' => ['value' => 'Legacy QR text'],
+    ]]]]);
+    $content->users()->attach($user);
+
+    Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->assertSet('elements.0.settings.qr_type', 'text')
+        ->assertSet('elements.0.settings.value', 'Legacy QR text')
+        ->assertSet('elements.0.settings.color', '#000000')
+        ->assertSet('elements.0.settings.inverted', false)
+        ->call('preview')
+        ->assertHasNoErrors();
+});
+
+test('content editor reports a QR code that does not fit', function (): void {
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    $content->users()->attach($user);
+
+    Livewire::actingAs($user)
+        ->test('pages::contents.editor', ['content' => $content])
+        ->call('addElement')
+        ->call('changeElementType', 0, 'qr')
+        ->set('elements.0.settings.value', 'Hello')
+        ->set('elements.0.width', 10)
+        ->call('preview')
+        ->assertHasErrors(['elements.0.settings.qr_type'])
+        ->assertSee('The QR code does not fit within its element. Increase its width and height.');
+});
+
 test('editor switches between borderless and bordered previews without changing final preview', function (): void {
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create([

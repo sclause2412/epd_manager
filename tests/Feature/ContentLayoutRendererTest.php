@@ -6,13 +6,168 @@ use App\Services\Epd2\ContentImages;
 use App\Services\Epd2\ContentLayoutRenderer;
 use App\Services\Epd2\InterventionRasterPainter;
 use App\Services\Epd2\LucideFont;
+use App\Services\Epd2\QrCodeMatrix;
+use App\Services\Epd2\QrCodePayload;
 use App\Services\Epd2\RasterImage;
 use App\Services\Epd2\RasterPainter;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 use Intervention\Image\Interfaces\ImageManagerInterface;
+
+test('QR payloads encode each supported type', function (array $settings, string $expected): void {
+    expect(QrCodePayload::make($settings))->toBe($expected);
+})->with([
+    'legacy text' => [['value' => "Grüße\nWelt"], "Grüße\nWelt"],
+    'url' => [['qr_type' => 'url', 'qr_data' => ['url' => 'https://example.test/a?b=1']], 'https://example.test/a?b=1'],
+    'call' => [['qr_type' => 'call', 'qr_data' => ['phone' => '+43 (123) 456-789']], 'tel:+43123456789'],
+    'geo' => [['qr_type' => 'geo', 'qr_data' => ['latitude' => '-12.5', 'longitude' => '0']], 'geo:-12.5,0'],
+    'vcard' => [
+        ['qr_type' => 'vcard', 'qr_data' => ['first_name' => 'Ada', 'last_name' => 'Doe, Jr.', 'organization' => "A;B\nC", 'phone' => '+123', 'email' => 'ada@example.test', 'url' => 'https://example.test/a;b,c']],
+        "BEGIN:VCARD\r\nVERSION:3.0\r\nN:Doe\\, Jr.;Ada;;;\r\nFN:Ada Doe\\, Jr.\r\nORG:A\\;B\\nC\r\nTEL:+123\r\nEMAIL:ada@example.test\r\nURL:https://example.test/a;b,c\r\nEND:VCARD",
+    ],
+    'event' => [
+        ['qr_type' => 'event', 'qr_data' => ['title' => 'Team, meeting', 'start' => '2026-12-02T09:30', 'end' => '2026-12-02T10:30', 'location' => 'Room; 1', 'description' => "One\nTwo"]],
+        "BEGIN:VEVENT\r\nSUMMARY:Team\\, meeting\r\nDTSTART:20261202T093000\r\nDTEND:20261202T103000\r\nLOCATION:Room\\; 1\r\nDESCRIPTION:One\\nTwo\r\nEND:VEVENT",
+    ],
+    'wifi' => [
+        ['qr_type' => 'wifi', 'qr_data' => ['ssid' => 'A;B', 'security' => 'WPA', 'password' => 'p:a\\ss"word', 'hidden' => true]],
+        'WIFI:T:WPA;S:A\\;B;P:p\\:a\\\\ss\\"word;H:true;;',
+    ],
+    'open wifi' => [
+        ['qr_type' => 'wifi', 'qr_data' => ['ssid' => 'Guest', 'security' => 'nopass', 'password' => 'old', 'hidden' => false]],
+        'WIFI:T:nopass;S:Guest;H:false;;',
+    ],
+]);
+
+test('structured QR data is rendered as its encoded payload', function (): void {
+    $renderer = resolve(ContentLayoutRenderer::class);
+    $structured = ['type' => 'qr', 'width' => 160, 'height' => 160, 'settings' => [
+        'qr_type' => 'call', 'qr_data' => ['phone' => '+43 123'],
+    ]];
+    $plain = $structured;
+    $plain['settings'] = ['value' => 'tel:+43123'];
+
+    expect($renderer->render([$structured], 160, 160))->toBe($renderer->render([$plain], 160, 160));
+});
+
+test('empty QR content leaves underlying elements unchanged', function (): void {
+    $renderer = resolve(ContentLayoutRenderer::class);
+    $shape = ['type' => 'shape', 'width' => 40, 'height' => 40, 'settings' => ['fill_color' => '#FF0000', 'stroke_width' => 0]];
+    $emptyQr = ['type' => 'qr', 'width' => 40, 'height' => 40, 'settings' => ['value' => '']];
+
+    $original = $renderer->render([$shape], 40, 40);
+
+    expect(resolve(ImageManagerInterface::class)->decodeBinary($original)->colorAt(20, 20)->toHex())->toBe('ff0000')
+        ->and($renderer->render([$shape, $emptyQr], 40, 40))->toBe($original);
+});
+
+test('QR payload rejects malformed field types', function (array $settings, string $field): void {
+    try {
+        QrCodePayload::make($settings);
+        $this->fail('Invalid QR data was accepted.');
+    } catch (ValidationException $exception) {
+        expect($exception->errors())->toHaveKey($field);
+    }
+})->with([
+    'invalid QR type' => [['qr_type' => 'unknown'], 'type'],
+    'invalid text field' => [['qr_type' => 'call', 'qr_data' => ['phone' => ['123']]], 'data.phone'],
+    'invalid coordinate field' => [['qr_type' => 'geo', 'qr_data' => ['latitude' => true, 'longitude' => 0]], 'data.latitude'],
+    'stringable email' => [['qr_type' => 'vcard', 'qr_data' => ['first_name' => 'Ada', 'email' => new class
+    {
+        public function __toString(): string
+        {
+            return 'ada@example.test';
+        }
+    }]], 'data.email'],
+]);
+
+test('QR codes render with a white quiet zone and the encoded module pattern', function (): void {
+    $value = 'https://example.test/display';
+    $size = 140;
+    $matrix = QrCodeMatrix::fromValue($value);
+    $image = resolve(ImageManagerInterface::class)->decodeBinary(resolve(ContentLayoutRenderer::class)->render([[
+        'type' => 'qr',
+        'width' => $size,
+        'height' => $size,
+        'settings' => ['value' => $value],
+    ]], $size, $size));
+    $totalModules = $matrix->getWidth() + 8;
+
+    expect($image->colorAt(0, 0)->toHex())->toBe('ffffff')
+        ->and($image->colorAt($size - 1, $size - 1)->toHex())->toBe('ffffff');
+
+    for ($y = 0; $y < $matrix->getHeight(); $y++) {
+        for ($x = 0; $x < $matrix->getWidth(); $x++) {
+            $pixelX = intdiv((2 * ($x + 4) + 1) * $size, 2 * $totalModules);
+            $pixelY = intdiv((2 * ($y + 4) + 1) * $size, 2 * $totalModules);
+            $expected = $matrix->get($x, $y) === 1 ? '000000' : 'ffffff';
+
+            expect($image->colorAt($pixelX, $pixelY)->toHex())->toBe($expected);
+        }
+    }
+});
+
+test('QR colors and inversion apply to modules and the quiet zone', function (string $color, bool|string $inverted, string $foreground, string $background): void {
+    $image = resolve(ImageManagerInterface::class)->decodeBinary(resolve(ContentLayoutRenderer::class)->render([[
+        'type' => 'qr',
+        'width' => 145,
+        'height' => 145,
+        'settings' => ['value' => 'hello', 'color' => $color, 'inverted' => $inverted],
+    ]], 145, 145));
+
+    expect($image->colorAt(0, 0)->toHex())->toBe($background)
+        ->and($image->colorAt(144, 144)->toHex())->toBe($background)
+        ->and($image->colorAt(22, 22)->toHex())->toBe($foreground)
+        ->and($image->colorAt(57, 22)->toHex())->toBe($background);
+})->with([
+    'hex color' => ['#1267AB', false, '1267ab', 'ffffff'],
+    'logical color inverted' => ['red', true, 'ffffff', 'ff0000'],
+    'boolean string false' => ['#000000', '0', '000000', 'ffffff'],
+    'boolean string true' => ['#000000', '1', 'ffffff', '000000'],
+]);
+
+test('legacy QR codes ignore unrelated element style colors', function (): void {
+    $image = resolve(ImageManagerInterface::class)->decodeBinary(resolve(ContentLayoutRenderer::class)->render([[
+        'type' => 'qr', 'width' => 145, 'height' => 145,
+        'style' => ['color' => '#FF0000'],
+        'settings' => ['value' => 'hello'],
+    ]], 145, 145));
+
+    expect($image->colorAt(0, 0)->toHex())->toBe('ffffff')
+        ->and($image->colorAt(22, 22)->toHex())->toBe('000000');
+});
+
+test('QR codes reject invalid inversion settings when rendered', function (mixed $inverted): void {
+    expect(fn () => resolve(ContentLayoutRenderer::class)->render([[
+        'type' => 'qr', 'width' => 145, 'height' => 145,
+        'settings' => ['value' => 'hello', 'inverted' => $inverted],
+    ]], 145, 145))->toThrow(RuntimeException::class, 'Invalid QR code inversion.');
+})->with(['invalid', null]);
+
+test('QR codes reject invalid colors when rendered', function (): void {
+    expect(fn () => resolve(ContentLayoutRenderer::class)->render([[
+        'type' => 'qr', 'width' => 145, 'height' => 145,
+        'settings' => ['value' => 'hello', 'color' => null],
+    ]], 145, 145))->toThrow(RuntimeException::class, 'Invalid QR code color in content layout.');
+});
+
+test('QR codes reject values that exceed the encoder byte limit', function (): void {
+    expect(fn () => QrCodeMatrix::fromValue(str_repeat('é', 1001)))
+        ->toThrow(RuntimeException::class, 'Invalid QR code content.');
+});
+
+test('QR codes that cannot fit in their element fail explicitly', function (): void {
+    expect(fn () => resolve(ContentLayoutRenderer::class)->render([[
+        'type' => 'qr',
+        'width' => 20,
+        'height' => 20,
+        'settings' => ['value' => 'hello'],
+    ]], 20, 20))
+        ->toThrow(RuntimeException::class, 'The QR code does not fit within its element.');
+});
 
 test('image display modes render and align the image inside its element', function (string $mode, string $horizontal, string $vertical, string $topLeft, string $bottomRight): void {
     Storage::fake('local');
@@ -657,7 +812,7 @@ test('content previews render wrapped and domain-specific text elements', functi
         ['type' => 'calendar', 'width' => 60, 'height' => 12, 'settings' => ['source' => 'Events']],
         ['type' => 'image', 'width' => 60, 'height' => 12],
         ['type' => 'icon', 'width' => 60, 'height' => 12, 'settings' => ['icon' => 'sun']],
-        ['type' => 'qr', 'width' => 60, 'height' => 12, 'settings' => ['value' => 'https://example.test']],
+        ['type' => 'qr', 'width' => 60, 'height' => 60, 'settings' => ['value' => 'https://example.test']],
         ['type' => 'barcode', 'width' => 60, 'height' => 12, 'settings' => ['value' => '12345']],
         ['type' => 'chart', 'width' => 60, 'height' => 12, 'settings' => ['chart_type' => 'line']],
         ['type' => 'custom', 'width' => 60, 'height' => 12],

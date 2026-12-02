@@ -154,6 +154,12 @@ package. `npm run build` copies the matching font, catalog, and license to
 `resources/fonts/lucide-generated/`. Deploy this generated directory with the
 application; Node.js and `node_modules` are not needed at runtime.
 
+QR code elements support text, HTTP(S) URLs, vCards, phone calls, coordinates,
+events, and Wi-Fi networks. Event times are local (without a timezone). Wi-Fi
+credentials are stored in the layout and embedded in the QR code, so anyone
+who can view or scan it can read the password. QR payloads are limited to
+2,000 UTF-8 bytes; increase the element dimensions if the code does not fit.
+
 Date/time elements render the current time in the application timezone. Choose
 from preset weekday, date, time, or combined format examples, or enter a custom
 [PHP date format](https://www.php.net/manual/en/datetime.format.php). Add

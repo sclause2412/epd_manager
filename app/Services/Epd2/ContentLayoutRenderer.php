@@ -173,6 +173,64 @@ final class ContentLayoutRenderer
     }
 
     /**
+     * @param  array<array-key, mixed>  $settings
+     */
+    private function drawQrCode(RasterImage $layer, array $settings): void
+    {
+        $value = QrCodePayload::make($settings);
+        if ($value === '') {
+            return;
+        }
+
+        $matrix = QrCodeMatrix::fromValue($value);
+        $quietZone = 4;
+        $matrixSize = $matrix->getWidth();
+        $totalModules = $matrixSize + ($quietZone * 2);
+        $size = min($layer->width(), $layer->height());
+        throw_unless($totalModules <= $size, RuntimeException::class, 'The QR code does not fit within its element.');
+
+        $color = LogicalColors::toHex($this->stringValue(array_key_exists('color', $settings) ? $settings['color'] : '#000000', 'QR code color'));
+        $inverted = array_key_exists('inverted', $settings) ? $settings['inverted'] : false;
+        throw_unless(in_array($inverted, [true, false, 1, 0, '1', '0'], true), RuntimeException::class, 'Invalid QR code inversion.');
+        $inverted = in_array($inverted, [true, 1, '1'], true);
+        $background = $inverted ? $color : '#FFFFFF';
+        $foreground = $inverted ? '#FFFFFF' : $color;
+        $left = intdiv($layer->width() - $size, 2);
+        $top = intdiv($layer->height() - $size, 2);
+        $this->painter->shape($layer, 'rectangle', $background, $background, 0, []);
+
+        for ($y = 0; $y < $matrixSize; $y++) {
+            $runStart = null;
+            for ($x = 0; $x <= $matrixSize; $x++) {
+                $isDark = $x < $matrixSize && $matrix->get($x, $y) === 1;
+                if ($isDark && $runStart === null) {
+                    $runStart = $x;
+                }
+                if ($isDark || $runStart === null) {
+                    continue;
+                }
+
+                $x1 = $left + intdiv(($runStart + $quietZone) * $size, $totalModules);
+                $x2 = $left + intdiv(($x + $quietZone) * $size, $totalModules) - 1;
+                $moduleY = $y + $quietZone;
+                $y1 = $top + intdiv($moduleY * $size, $totalModules);
+                $y2 = $top + intdiv(($moduleY + 1) * $size, $totalModules) - 1;
+                $lineHeight = $y2 - $y1 + 1;
+                $this->painter->line(
+                    $layer,
+                    $x1,
+                    $y1 + intdiv($lineHeight, 2),
+                    $x2,
+                    $y1 + intdiv($lineHeight, 2),
+                    $foreground,
+                    $lineHeight,
+                );
+                $runStart = null;
+            }
+        }
+    }
+
+    /**
      * @param  array<array-key, mixed>  $element
      */
     private function renderElement(RasterImage $canvas, array $element, CarbonImmutable $renderedAt, string $language, ?string $contentId, int $contentWidth, int $contentHeight, bool $showMissingImagePlaceholders): void
@@ -190,6 +248,8 @@ final class ContentLayoutRenderer
             $this->drawIcon($layer, $settings, $style);
         } elseif ($type === 'image') {
             $this->drawImage($layer, $settings, $style, $contentId, $contentWidth, $contentHeight, $showMissingImagePlaceholders);
+        } elseif ($type === 'qr') {
+            $this->drawQrCode($layer, $settings);
         } else {
             $this->drawText($layer, $this->elementText($type, $settings, $renderedAt, $language), $style);
         }
@@ -525,7 +585,7 @@ final class ContentLayoutRenderer
             'news' => $this->stringValue($settings['source'] ?? 'News', 'news source'),
             'weather' => $this->stringValue($settings['location'] ?? 'Weather', 'weather location'),
             'calendar' => $this->stringValue($settings['source'] ?? 'Calendar', 'calendar source'),
-            'qr', 'barcode' => $this->stringValue($settings['value'] ?? '', 'code value'),
+            'barcode' => $this->stringValue($settings['value'] ?? '', 'code value'),
             'chart' => $this->stringValue($settings['chart_type'] ?? 'Chart', 'chart type'),
             default => ucfirst($type),
         };

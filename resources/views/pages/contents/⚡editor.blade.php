@@ -8,11 +8,14 @@ use App\Services\Epd2\DateTimeFormats;
 use App\Services\Epd2\LucideFont;
 use App\Services\Epd2\ManagedFontCatalog;
 use App\Services\Epd2\PreviewImageStore;
+use App\Services\Epd2\QrCodeMatrix;
+use App\Services\Epd2\QrCodePayload;
 use App\Support\LogicalColors;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
 use Livewire\Attributes\Locked;
 use Livewire\Attributes\Title;
 use Livewire\Component;
@@ -32,7 +35,7 @@ new #[Title('Content editor')] class extends Component
         'image' => 'Image',
         'shape' => 'Shape',
         'icon' => 'Lucide icon',
-        'qr' => 'QR code (not ready)',
+        'qr' => 'QR code',
         'barcode' => 'Barcode (not ready)',
         'chart' => 'Chart (not ready)',
     ];
@@ -171,6 +174,16 @@ new #[Title('Content editor')] class extends Component
         $this->elements[$index]['settings'][$field] = LogicalColors::REFERENCE_HEX[$color];
     }
 
+    public function setQrColor(int $index, string $color): void
+    {
+        $this->authorizeEditor();
+        abort_unless(isset($this->elements[$index]) && $this->elements[$index]['type'] === 'qr', 404);
+        abort_unless(array_key_exists($color, LogicalColors::REFERENCE_HEX), 422);
+        abort_unless(is_array($this->elements[$index]['settings'] ?? null), 422);
+
+        $this->elements[$index]['settings']['color'] = LogicalColors::REFERENCE_HEX[$color];
+    }
+
     public function addElement(): void
     {
         $this->authorizeEditor();
@@ -185,6 +198,13 @@ new #[Title('Content editor')] class extends Component
         abort_unless(array_key_exists($index, $this->elements), 404);
         abort_unless(array_key_exists($type, self::ELEMENT_TYPES), 422);
         unset($this->imageUploads[$index], $this->imageChangeNotices[$index]);
+        if ($type === 'qr') {
+            $width = $this->elements[$index]['width'] ?? null;
+            $height = $this->elements[$index]['height'] ?? null;
+            abort_unless(is_numeric($width) && is_numeric($height), 422, 'Invalid element dimensions.');
+            $this->elements[$index]['width'] = max(160, (int) $width);
+            $this->elements[$index]['height'] = max(160, (int) $height);
+        }
         $this->elements[$index]['type'] = $type;
         $this->elements[$index]['settings'] = $this->defaultSettings($type);
         $this->previewSignature = null;
@@ -276,7 +296,7 @@ new #[Title('Content editor')] class extends Component
             $this->contentLanguage = $content->language;
             $this->previewSignature = null;
         }
-        $this->validate($this->elementRules());
+        $this->validateElements();
         $userId = Auth::id();
         abort_unless(is_string($userId), 403);
 
@@ -350,7 +370,7 @@ new #[Title('Content editor')] class extends Component
     {
         Gate::authorize('create', Content::class);
         $this->authorizeEditor();
-        $this->validate($this->elementRules());
+        $this->validateElements();
 
         if ($this->previewSignature === null || ! hash_equals($this->previewSignature, $this->elementsSignature())) {
             $this->addError('preview', __('Preview the current layout before saving.'));
@@ -425,7 +445,7 @@ new #[Title('Content editor')] class extends Component
             $this->contentLanguage = $content->language;
             $this->previewSignature = null;
         }
-        $this->validate($this->elementRules());
+        $this->validateElements();
         $userId = Auth::id();
         abort_unless(is_string($userId), 403);
 
@@ -495,7 +515,7 @@ new #[Title('Content editor')] class extends Component
     private function persistLayout(): mixed
     {
         $this->authorizeEditor();
-        $this->validate($this->elementRules());
+        $this->validateElements();
 
         $user = Auth::user();
         abort_unless($user instanceof User, 403);
@@ -613,7 +633,7 @@ new #[Title('Content editor')] class extends Component
             'x' => 0,
             'y' => 0,
             'width' => 160,
-            'height' => 48,
+            'height' => $type === 'qr' ? 160 : 48,
             'anchor' => 'top-left',
             'rotation' => 0,
             'enabled' => true,
@@ -662,7 +682,7 @@ new #[Title('Content editor')] class extends Component
                 'inner_radius_ratio' => 0.45,
             ],
             'icon' => ['icon' => 'house'],
-            'qr' => ['value' => ''],
+            'qr' => ['value' => '', 'qr_type' => 'text', 'qr_data' => ['security' => 'WPA', 'hidden' => false], 'color' => '#000000', 'inverted' => false],
             'barcode' => ['value' => '', 'format' => 'code128'],
             'chart' => ['chart_type' => 'bar', 'data' => '1,2,3'],
             default => [],
@@ -675,8 +695,43 @@ new #[Title('Content editor')] class extends Component
         return $settings;
     }
 
+    private function validateElements(): void
+    {
+        $this->validate($this->elementRules());
+        $errors = [];
+        foreach ($this->elements as $index => $element) {
+            if (($element['type'] ?? null) !== 'qr') {
+                continue;
+            }
+
+            $settings = $element['settings'] ?? null;
+            $width = $element['width'] ?? null;
+            $height = $element['height'] ?? null;
+            abort_unless(is_array($settings) && is_numeric($width) && is_numeric($height), 422, 'Invalid QR code element.');
+
+            try {
+                $value = QrCodePayload::make($settings);
+                if ($value !== '' && QrCodeMatrix::fromValue($value)->getWidth() + 8 > min((int) $width, (int) $height)) {
+                    $errors["elements.$index.settings.qr_type"] = [__('The QR code does not fit within its element. Increase its width and height.')];
+                }
+            } catch (ValidationException $exception) {
+                foreach ($exception->errors() as $field => $messages) {
+                    $key = match ($field) {
+                        'type' => 'qr_type',
+                        'data' => 'qr_data',
+                        default => str_starts_with($field, 'data.') ? 'qr_data.'.substr($field, 5) : $field,
+                    };
+                    $errors["elements.$index.settings.$key"] = $messages;
+                }
+            }
+        }
+        if ($errors !== []) {
+            throw ValidationException::withMessages($errors);
+        }
+    }
+
     /**
-     * @return array<string, array<int, string|\Illuminate\Validation\Rules\In>>
+     * @return array<string, array<int, string|\Closure|\Illuminate\Validation\Rules\In>>
      */
     private function elementRules(): array
     {
@@ -732,6 +787,20 @@ new #[Title('Content editor')] class extends Component
 
             if (($element['type'] ?? null) === 'icon') {
                 $rules["elements.$index.settings.icon"] = ['required', 'string', 'max:100', Rule::in(LucideFont::names())];
+            }
+
+            if (($element['type'] ?? null) === 'qr') {
+                $rules["elements.$index.settings.color"] = ['required', 'string', 'regex:/^#[0-9A-Fa-f]{6}$/'];
+                $rules["elements.$index.settings.inverted"] = ['required', 'boolean'];
+                $rules["elements.$index.settings.value"][] = function (string $attribute, mixed $value, \Closure $fail): void {
+                    if ($value !== null && $value !== '' && (! is_string($value) || ! QrCodeMatrix::supportsValue($value))) {
+                        $fail(
+                            (string) __('QR code content must be valid UTF-8 and no more than :bytes bytes.', [
+                                'bytes' => QrCodeMatrix::MAX_VALUE_BYTES,
+                            ]),
+                        );
+                    }
+                };
             }
 
             if (($element['type'] ?? null) === 'shape') {
@@ -1175,7 +1244,7 @@ new #[Title('Content editor')] class extends Component
                             <flux:textarea wire:model="elements.{{ $index }}.settings.text"
                                 label="{{ __('Text') }}" maxlength="4000" />
                         @endif
-                    @elseif (!in_array($element['type'], ['shape', 'image'], true))
+                    @elseif (!in_array($element['type'], ['shape', 'image', 'qr'], true))
                         <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
                             <flux:input wire:model="elements.{{ $index }}.style.font_size" type="number"
                                 label="{{ __('Size') }}" min="1" max="512" />
@@ -1501,17 +1570,176 @@ new #[Title('Content editor')] class extends Component
                                         maxlength="100" />
                                     <flux:error name="elements.{{ $index }}.settings.icon" />
                                 </flux:field>
-                            @elseif (in_array($element['type'], ['qr', 'barcode'], true))
+                            @elseif ($element['type'] === 'qr')
+                                <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                                    <flux:select wire:model.live="elements.{{ $index }}.settings.qr_type"
+                                        label="{{ __('QR code type') }}">
+                                        @foreach (QrCodePayload::TYPES as $qrType => $label)
+                                            <flux:select.option :value="$qrType">{{ __($label) }}
+                                            </flux:select.option>
+                                        @endforeach
+                                    </flux:select>
+                                    <flux:field>
+                                        <flux:label>{{ __('Color (HEX)') }}</flux:label>
+                                        <flux:input.group>
+                                            <flux:input wire:model="elements.{{ $index }}.settings.color"
+                                                placeholder="#000000" />
+                                            <flux:dropdown position="bottom" align="end">
+                                                <flux:button type="button" variant="outline" icon="chevron-down"
+                                                    aria-label="{{ __('Choose logical color') }}"
+                                                    title="{{ __('Choose logical color') }}" />
+                                                <flux:menu>
+                                                    @foreach ($this->logicalColors() as $color => $label)
+                                                        <flux:menu.item as="button" type="button"
+                                                            wire:click="setQrColor({{ $index }}, '{{ $color }}')"
+                                                            data-editor-change="true">
+                                                            {{ $label }}
+                                                        </flux:menu.item>
+                                                    @endforeach
+                                                </flux:menu>
+                                            </flux:dropdown>
+                                        </flux:input.group>
+                                        <flux:error name="elements.{{ $index }}.settings.color" />
+                                    </flux:field>
+                                    <div class="self-center">
+                                        <flux:checkbox wire:model="elements.{{ $index }}.settings.inverted"
+                                            label="{{ __('Inverted') }}" />
+                                        <flux:error name="elements.{{ $index }}.settings.inverted" />
+                                    </div>
+                                    <div class="col-span-full">
+                                        <flux:text>
+                                            {{ __('Colored or inverted QR codes may not be readable by every scanner. Ensure sufficient contrast and test the code.') }}
+                                        </flux:text>
+                                    </div>
+                                    <div wire:key="qr-fields-{{ $index }}-{{ $element['settings']['qr_type'] ?? 'text' }}"
+                                        class="contents">
+                                        @switch($element['settings']['qr_type'] ?? 'text')
+                                            @case('text')
+                                                <div class="col-span-full">
+                                                    <flux:textarea wire:model="elements.{{ $index }}.settings.value"
+                                                        label="{{ __('QR code value') }}" maxlength="2000" />
+                                                </div>
+                                            @break
+
+                                            @case('url')
+                                                <div class="col-span-full">
+                                                    <flux:input
+                                                        wire:model="elements.{{ $index }}.settings.qr_data.url"
+                                                        type="url" label="{{ __('URL') }}" placeholder="https://"
+                                                        maxlength="2000" />
+                                                </div>
+                                            @break
+
+                                            @case('call')
+                                                <flux:input wire:model="elements.{{ $index }}.settings.qr_data.phone"
+                                                    type="tel" label="{{ __('Phone number') }}"
+                                                    placeholder="+43 123 456789" maxlength="50" />
+                                            @break
+
+                                            @case('geo')
+                                                <flux:input
+                                                    wire:model="elements.{{ $index }}.settings.qr_data.latitude"
+                                                    type="number" step="any" min="-90" max="90"
+                                                    label="{{ __('Latitude') }}" />
+                                                <flux:input
+                                                    wire:model="elements.{{ $index }}.settings.qr_data.longitude"
+                                                    type="number" step="any" min="-180" max="180"
+                                                    label="{{ __('Longitude') }}" />
+                                            @break
+
+                                            @case('vcard')
+                                                <flux:input
+                                                    wire:model="elements.{{ $index }}.settings.qr_data.first_name"
+                                                    label="{{ __('First name') }}" maxlength="200" />
+                                                <flux:input
+                                                    wire:model="elements.{{ $index }}.settings.qr_data.last_name"
+                                                    label="{{ __('Last name') }}" maxlength="200" />
+                                                <flux:input
+                                                    wire:model="elements.{{ $index }}.settings.qr_data.organization"
+                                                    label="{{ __('Organization') }}" maxlength="200" />
+                                                <flux:input wire:model="elements.{{ $index }}.settings.qr_data.phone"
+                                                    type="tel" label="{{ __('Phone number') }}" maxlength="50" />
+                                                <div class="lg:col-span-2">
+                                                    <flux:input
+                                                        wire:model="elements.{{ $index }}.settings.qr_data.email"
+                                                        type="email" label="{{ __('Email') }}" maxlength="254" />
+                                                </div>
+                                                <div class="col-span-full">
+                                                    <flux:input
+                                                        wire:model="elements.{{ $index }}.settings.qr_data.url"
+                                                        type="url" label="{{ __('URL') }}" maxlength="2000" />
+                                                </div>
+                                            @break
+
+                                            @case('event')
+                                                <div class="lg:col-span-2">
+                                                    <flux:input
+                                                        wire:model="elements.{{ $index }}.settings.qr_data.title"
+                                                        label="{{ __('Event title') }}" maxlength="200" />
+                                                </div>
+                                                <flux:input
+                                                    wire:model="elements.{{ $index }}.settings.qr_data.location"
+                                                    label="{{ __('Location') }}" maxlength="500" />
+                                                <div class="sm:col-start-1 lg:col-span-2">
+                                                    <flux:input
+                                                        wire:model="elements.{{ $index }}.settings.qr_data.start"
+                                                        type="datetime-local" label="{{ __('Start') }}" />
+                                                </div>
+                                                <div class="lg:col-span-2">
+                                                    <flux:input
+                                                        wire:model="elements.{{ $index }}.settings.qr_data.end"
+                                                        type="datetime-local" label="{{ __('End') }}" />
+                                                </div>
+                                                <div class="col-span-full">
+                                                    <flux:text>{{ __('Event times are local times without a time zone.') }}
+                                                    </flux:text>
+                                                </div>
+                                                <div class="col-span-full">
+                                                    <flux:textarea
+                                                        wire:model="elements.{{ $index }}.settings.qr_data.description"
+                                                        label="{{ __('Description') }}" maxlength="2000" />
+                                                </div>
+                                            @break
+
+                                            @case('wifi')
+                                                <flux:input wire:model="elements.{{ $index }}.settings.qr_data.ssid"
+                                                    label="{{ __('Network name (SSID)') }}" maxlength="32" />
+                                                <flux:select
+                                                    wire:model.live="elements.{{ $index }}.settings.qr_data.security"
+                                                    label="{{ __('Security') }}">
+                                                    <flux:select.option value="WPA">WPA / WPA2</flux:select.option>
+                                                    <flux:select.option value="WEP">WEP</flux:select.option>
+                                                    <flux:select.option value="nopass">{{ __('Open network') }}
+                                                    </flux:select.option>
+                                                </flux:select>
+                                                @if (($element['settings']['qr_data']['security'] ?? 'WPA') !== 'nopass')
+                                                    <flux:input
+                                                        wire:model="elements.{{ $index }}.settings.qr_data.password"
+                                                        label="{{ __('Password') }}" maxlength="255" />
+                                                @endif
+                                                <div class="self-center">
+                                                    <flux:checkbox
+                                                        wire:model="elements.{{ $index }}.settings.qr_data.hidden"
+                                                        label="{{ __('Hidden network') }}" />
+                                                </div>
+                                                <div class="col-span-full">
+                                                    <flux:text>
+                                                        {{ __('The Wi-Fi password is embedded in the QR code and visible to anyone who can scan it.') }}
+                                                    </flux:text>
+                                                </div>
+                                            @break
+                                        @endswitch
+                                    </div>
+                                </div>
+                            @elseif ($element['type'] === 'barcode')
                                 <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
                                     <flux:input wire:model="elements.{{ $index }}.settings.value"
                                         label="{{ __('Code value') }}" maxlength="2000" />
-                                    @if ($element['type'] === 'barcode')
-                                        <flux:select wire:model="elements.{{ $index }}.settings.format"
-                                            label="{{ __('Barcode format') }}">
-                                            <flux:select.option value="code128">Code 128</flux:select.option>
-                                            <flux:select.option value="ean13">EAN-13</flux:select.option>
-                                        </flux:select>
-                                    @endif
+                                    <flux:select wire:model="elements.{{ $index }}.settings.format"
+                                        label="{{ __('Barcode format') }}">
+                                        <flux:select.option value="code128">Code 128</flux:select.option>
+                                        <flux:select.option value="ean13">EAN-13</flux:select.option>
+                                    </flux:select>
                                 </div>
                             @elseif ($element['type'] === 'chart')
                                 <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -1528,98 +1756,98 @@ new #[Title('Content editor')] class extends Component
                         </div>
                     @endif
                 </article>
-            @empty
-                <div
-                    class="rounded-xl border border-dashed border-zinc-300 p-8 text-center text-zinc-500 dark:border-zinc-700">
-                    {{ __('No elements yet. Add an element to begin building this content.') }}
-                </div>
-            @endforelse
+                @empty
+                    <div
+                        class="rounded-xl border border-dashed border-zinc-300 p-8 text-center text-zinc-500 dark:border-zinc-700">
+                        {{ __('No elements yet. Add an element to begin building this content.') }}
+                    </div>
+                @endforelse
 
-            <flux:button variant="outline" icon="plus" wire:click="addElement" data-editor-change="true">
-                {{ __('Add element') }}
-            </flux:button>
+                <flux:button variant="outline" icon="plus" wire:click="addElement" data-editor-change="true">
+                    {{ __('Add element') }}
+                </flux:button>
+            </div>
+
+            <aside class="flex flex-col gap-4">
+                <div class="rounded-xl border border-zinc-200 p-4 dark:border-zinc-700">
+                    <flux:heading size="lg">{{ __('Layout preview') }}</flux:heading>
+                    <flux:subheading>
+                        {{ __('This preview is rendered as a PNG with the selected fonts and typography settings.') }}
+                    </flux:subheading>
+
+                    @if ($this->isPreviewCurrent() && $this->previewImageUrl() !== null)
+                        <div class="mt-4 overflow-auto rounded-lg bg-zinc-100 p-3 dark:bg-zinc-900">
+                            <x-content-layout-canvas :src="$this->previewImageUrl()" :width="$this->previewWidth()" :height="$this->previewHeight()"
+                                show-canvas-border />
+                        </div>
+                    @else
+                        <div
+                            class="mt-4 rounded-lg border border-dashed border-zinc-300 p-6 text-center text-sm text-zinc-500 dark:border-zinc-700">
+                            {{ __('Press Preview to inspect the current element positions.') }}
+                        </div>
+                    @endif
+
+                    <div class="mt-4 flex flex-wrap gap-3">
+                        <flux:button variant="outline" icon="eye" wire:click="preview"
+                            x-bind:disabled="imageUploading">
+                            {{ __('Preview') }}
+                        </flux:button>
+                        <flux:button variant="outline" icon="eye" wire:click="preview(true)"
+                            x-bind:disabled="imageUploading">
+                            {{ __('Preview with border') }}
+                        </flux:button>
+                        <flux:button variant="outline" icon="eye" wire:click="openFinalView"
+                            x-bind:disabled="imageUploading" data-navigation-approved="true">
+                            {{ __('Final preview') }}
+                        </flux:button>
+                    </div>
+                </div>
+
+                @can('create', App\Models\Content::class)
+                    <details class="rounded-xl border border-zinc-200 p-4 dark:border-zinc-700">
+                        <summary class="cursor-pointer font-medium">{{ __('Save as new content') }}</summary>
+                        <form wire:submit="saveAsNew" x-on:submit="navigationApproved = true"
+                            class="mt-4 flex flex-col gap-4">
+                            <flux:input wire:model="newContentName" label="{{ __('New content name') }}" required
+                                maxlength="150" />
+                            <flux:button type="submit" variant="outline"
+                                x-bind:disabled="imageUploading || @js(!$this->isPreviewCurrent())">
+                                {{ __('Create copy') }}
+                            </flux:button>
+                        </form>
+                    </details>
+                @endcan
+            </aside>
         </div>
 
-        <aside class="flex flex-col gap-4">
-            <div class="rounded-xl border border-zinc-200 p-4 dark:border-zinc-700">
-                <flux:heading size="lg">{{ __('Layout preview') }}</flux:heading>
-                <flux:subheading>
-                    {{ __('This preview is rendered as a PNG with the selected fonts and typography settings.') }}
-                </flux:subheading>
+        <flux:modal name="unsaved-navigation" wire:model="showNavigationConfirmation" :dismissible="false"
+            :escapable="false" :closable="false" class="md:min-w-md">
+            <div class="space-y-6">
+                <div class="space-y-2">
+                    <flux:heading size="lg">{{ __('Unsaved changes') }}</flux:heading>
+                    <flux:text>
+                        {{ __('Discard your changes and leave, or stay to save them.') }}
+                    </flux:text>
+                </div>
 
-                @if ($this->isPreviewCurrent() && $this->previewImageUrl() !== null)
-                    <div class="mt-4 overflow-auto rounded-lg bg-zinc-100 p-3 dark:bg-zinc-900">
-                        <x-content-layout-canvas :src="$this->previewImageUrl()" :width="$this->previewWidth()" :height="$this->previewHeight()"
-                            show-canvas-border />
-                    </div>
-                @else
-                    <div
-                        class="mt-4 rounded-lg border border-dashed border-zinc-300 p-6 text-center text-sm text-zinc-500 dark:border-zinc-700">
-                        {{ __('Press Preview to inspect the current element positions.') }}
-                    </div>
+                @if ($errors->any())
+                    <flux:callout variant="danger">
+                        <ul class="list-inside list-disc space-y-1">
+                            @foreach ($errors->all() as $message)
+                                <li>{{ $message }}</li>
+                            @endforeach
+                        </ul>
+                    </flux:callout>
                 @endif
 
-                <div class="mt-4 flex flex-wrap gap-3">
-                    <flux:button variant="outline" icon="eye" wire:click="preview"
-                        x-bind:disabled="imageUploading">
-                        {{ __('Preview') }}
+                <div class="flex flex-wrap justify-end gap-3">
+                    <flux:button variant="outline" wire:click="stayOnEditor">
+                        {{ __('Stay') }}
                     </flux:button>
-                    <flux:button variant="outline" icon="eye" wire:click="preview(true)"
-                        x-bind:disabled="imageUploading">
-                        {{ __('Preview with border') }}
-                    </flux:button>
-                    <flux:button variant="outline" icon="eye" wire:click="openFinalView"
-                        x-bind:disabled="imageUploading" data-navigation-approved="true">
-                        {{ __('Final preview') }}
+                    <flux:button variant="danger" wire:click="discardChangesAndContinue" data-navigation-approved="true">
+                        {{ __('Discard changes') }}
                     </flux:button>
                 </div>
             </div>
-
-            @can('create', App\Models\Content::class)
-                <details class="rounded-xl border border-zinc-200 p-4 dark:border-zinc-700">
-                    <summary class="cursor-pointer font-medium">{{ __('Save as new content') }}</summary>
-                    <form wire:submit="saveAsNew" x-on:submit="navigationApproved = true"
-                        class="mt-4 flex flex-col gap-4">
-                        <flux:input wire:model="newContentName" label="{{ __('New content name') }}" required
-                            maxlength="150" />
-                        <flux:button type="submit" variant="outline"
-                            x-bind:disabled="imageUploading || @js(!$this->isPreviewCurrent())">
-                            {{ __('Create copy') }}
-                        </flux:button>
-                    </form>
-                </details>
-            @endcan
-        </aside>
-    </div>
-
-    <flux:modal name="unsaved-navigation" wire:model="showNavigationConfirmation" :dismissible="false"
-        :escapable="false" :closable="false" class="md:min-w-md">
-        <div class="space-y-6">
-            <div class="space-y-2">
-                <flux:heading size="lg">{{ __('Unsaved changes') }}</flux:heading>
-                <flux:text>
-                    {{ __('Discard your changes and leave, or stay to save them.') }}
-                </flux:text>
-            </div>
-
-            @if ($errors->any())
-                <flux:callout variant="danger">
-                    <ul class="list-inside list-disc space-y-1">
-                        @foreach ($errors->all() as $message)
-                            <li>{{ $message }}</li>
-                        @endforeach
-                    </ul>
-                </flux:callout>
-            @endif
-
-            <div class="flex flex-wrap justify-end gap-3">
-                <flux:button variant="outline" wire:click="stayOnEditor">
-                    {{ __('Stay') }}
-                </flux:button>
-                <flux:button variant="danger" wire:click="discardChangesAndContinue" data-navigation-approved="true">
-                    {{ __('Discard changes') }}
-                </flux:button>
-            </div>
-        </div>
-    </flux:modal>
-</section>
+        </flux:modal>
+    </section>

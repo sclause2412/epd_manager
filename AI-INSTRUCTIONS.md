@@ -817,6 +817,9 @@ the exact reference HEX from the central logical color table.
 -   Maximize code size within its configured element area while
     maintaining readability and aspect ratio.
 -   No interpolation and no dithering inside codes.
+-   QR codes support an arbitrary HEX or logical color and an inverted
+    mode that swaps the code color with the white background, including
+    the quiet zone. Warn users to check contrast and scanner readability.
 -   Map source code/background colors to the nearest available display
     color using perceptual color distance (CIELAB Delta E).
 -   Preserve the original element front/back ordering relative to normal
