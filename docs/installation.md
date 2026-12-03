@@ -20,6 +20,10 @@ and also supported in production, although not recommended there. If using
 SQLite, create `database/database.sqlite` before migration and ensure the web
 server can write to the file and its directory.
 
+Passkeys use the Laravel package's auto-incrementing numeric ID; their user
+foreign key remains a ULID. Databases created with the earlier ULID-based
+passkey migration must be recreated before using the updated migration.
+
 The web server must also be able to write to `storage/` and `bootstrap/cache/`.
 Point its document root to `public/`, not the project root.
 

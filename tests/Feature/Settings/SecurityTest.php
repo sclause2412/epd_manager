@@ -34,6 +34,27 @@ test('security settings page can be rendered', function (): void {
     $response->assertSee('Enable 2FA');
 });
 
+test('passkeys have numeric identifiers and can be removed from security settings', function (): void {
+    $user = User::factory()->create();
+    $passkey = $user->passkeys()->create([
+        'name' => 'Test passkey',
+        'credential_id' => 'test-credential',
+        'credential' => [],
+    ]);
+
+    expect($passkey->id)->toBeInt()->toBeGreaterThan(0);
+
+    $this->actingAs($user);
+
+    Livewire::test('pages::settings.security')
+        ->assertSee('Test passkey')
+        ->call('confirmDelete', $passkey->id)
+        ->call('deletePasskey')
+        ->assertSee('No passkeys yet');
+
+    $this->assertModelMissing($passkey);
+});
+
 test('security settings page requires password confirmation when enabled', function (): void {
     $user = User::factory()->create();
 
