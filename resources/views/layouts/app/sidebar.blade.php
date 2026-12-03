@@ -44,6 +44,7 @@
 
         <flux:spacer />
 
+        <livewire:elevation-control />
         <x-desktop-user-menu class="hidden lg:block" :name="auth()->user()->name" />
     </flux:sidebar>
 
@@ -94,7 +95,7 @@
     {{ $slot }}
 
     @persist('toast')
-        <flux:toast.group>
+        <flux:toast.group position="top end" expanded>
             <flux:toast />
         </flux:toast.group>
     @endpersist

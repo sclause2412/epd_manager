@@ -13,6 +13,7 @@ It is based on the requirements of
 - Create, duplicate, and manage content and layouts.
 - Edit and preview text, date/time, shapes, images, icons, QR codes, and
   barcodes.
+- TOTP-based session elevation for Admin and Setup users for future sensitive actions.
 - Use an EPD2 API for example images and a setup overview for assigned content.
 
 The project is under development. Weather, calendar, and news elements are

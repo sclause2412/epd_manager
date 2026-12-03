@@ -16,3 +16,15 @@ test('authenticated users can visit the dashboard', function (): void {
     $response = $this->get(route('dashboard'));
     $response->assertOk();
 });
+
+test('elevation appears once in the main sidebar above the account menu', function (): void {
+    $user = User::factory()->create(['permission_admin' => true]);
+
+    $response = $this->actingAs($user)->get(route('dashboard'));
+
+    $response->assertOk()->assertSeeInOrder([
+        'wire:click="openElevationModal"',
+        'data-test="sidebar-menu-button"',
+    ], false);
+    expect(substr_count($response->getContent(), 'wire:click="openElevationModal"'))->toBe(1);
+});

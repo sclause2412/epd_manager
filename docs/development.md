@@ -35,6 +35,19 @@ subsequent runs; use it only in a disposable development environment.
 - `/contents/{content}/settings` — content settings
 - `/setup` — setup overview for assigned contents
 
+## Elevation
+
+Users with Admin or Setup permission and confirmed two-factor authentication can
+elevate the current session from the main sidebar using a current TOTP code.
+Losing both permissions ends elevation. Codes can only be used once,
+including for sign-in; wait for a new code before elevating again. Users without two-factor
+authentication are directed to the security settings. Elevation is bound to the
+authenticated user and session, expires after 30 minutes, and can be ended
+manually or by logging out. The `elevated` middleware alias is available for
+future routes that require step-up authentication, and is preserved for
+subsequent Livewire requests on those routes. Sensitive actions are not
+implemented by this foundation step.
+
 ## Checks
 
 ```bash

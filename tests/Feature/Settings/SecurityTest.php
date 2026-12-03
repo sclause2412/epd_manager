@@ -100,6 +100,23 @@ test('two factor setup does not reveal the secret when already enabled', functio
     expect(decrypt($user->refresh()->two_factor_secret))->toBe('test-secret');
 });
 
+test('disabling two factor authentication notifies the elevation control', function (): void {
+    $user = User::factory()->create();
+    $user->forceFill([
+        'two_factor_secret' => encrypt('test-secret'),
+        'two_factor_recovery_codes' => encrypt(json_encode(['code1', 'code2'])),
+        'two_factor_confirmed_at' => now(),
+    ])->save();
+
+    $this->actingAs($user);
+
+    Livewire::test('pages::settings.security')
+        ->call('disable')
+        ->assertDispatched('two-factor-disabled');
+
+    expect($user->refresh()->two_factor_secret)->toBeNull();
+});
+
 test('recovery codes are only loaded when requested', function (): void {
     $user = User::factory()->create();
 

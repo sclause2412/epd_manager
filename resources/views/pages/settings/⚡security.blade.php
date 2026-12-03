@@ -56,6 +56,10 @@ new #[Title('Security settings')] class extends Component
             return;
         }
 
+        if (session()->pull('elevation.two_factor_setup_notice', false)) {
+            Flux::toast(variant: 'info', text: __('Please enable two-factor authentication before elevating your session.'));
+        }
+
         $this->canManageTwoFactor = Features::canManageTwoFactorAuthentication();
 
         if ($this->canManageTwoFactor) {
@@ -200,6 +204,7 @@ new #[Title('Security settings')] class extends Component
         $disableTwoFactorAuthentication(auth()->user());
 
         $this->twoFactorEnabled = false;
+        $this->dispatch('two-factor-disabled');
     }
 }; ?>
 
