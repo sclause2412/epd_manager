@@ -30,6 +30,17 @@ test('profile information can be updated', function (): void {
     expect($user->email_verified_at)->toBeNull();
 });
 
+test('a user can disable non-critical rendering failure emails', function (): void {
+    $user = User::factory()->create();
+
+    Livewire::actingAs($user)->test('pages::settings.profile')
+        ->set('renderFailureEmails', false)
+        ->call('updateProfileInformation')
+        ->assertHasNoErrors();
+
+    expect($user->refresh()->render_failure_emails)->toBeFalse();
+});
+
 test('email is stored in lowercase so the user can still log in', function (): void {
     $user = User::factory()->create();
 

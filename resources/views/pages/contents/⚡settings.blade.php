@@ -61,8 +61,7 @@ new #[Title('Content settings')] class extends Component
         $this->allowedHeightMin = $content->allowed_height_min;
         $this->allowedHeightMax = $content->allowed_height_max;
         $this->aspectRatioTolerance = (float) $content->aspect_ratio_tolerance;
-        $this->displayCheckWidth = $content->base_width;
-        $this->displayCheckHeight = $content->base_height;
+        [$this->displayCheckWidth, $this->displayCheckHeight] = ContentDimensionValidator::contentOrientedDisplayDimensions($content->base_width, $content->base_height, $content->rotation);
         $this->rotation = $content->rotation;
         $this->renderingMode = $content->rendering_mode;
         $this->language = $content->language;
@@ -87,6 +86,21 @@ new #[Title('Content settings')] class extends Component
     public function updatedBaseHeight(): void
     {
         $this->displayCheckResult = null;
+    }
+
+    public function updatedRotation(): void
+    {
+        $this->displayCheckResult = null;
+    }
+
+    public function orientedDisplayWidth(): int
+    {
+        return in_array($this->rotation, [90, 270], true) ? $this->displayCheckHeight : $this->displayCheckWidth;
+    }
+
+    public function orientedDisplayHeight(): int
+    {
+        return in_array($this->rotation, [90, 270], true) ? $this->displayCheckWidth : $this->displayCheckHeight;
     }
 
     public function updatedAspectRatioTolerance(): void
@@ -119,6 +133,7 @@ new #[Title('Content settings')] class extends Component
             'allowedHeightMin' => ['required', 'integer', 'min:1', 'max:4000'],
             'allowedHeightMax' => ['required', 'integer', 'min:1', 'max:4000'],
             'aspectRatioTolerance' => ['required', 'numeric', 'min:0', 'max:100'],
+            'rotation' => ['required', 'integer', 'in:0,90,180,270'],
         ]);
 
         try {
@@ -137,7 +152,7 @@ new #[Title('Content settings')] class extends Component
             return;
         }
 
-        $this->displayCheckResult = ContentDimensionValidator::evaluateDisplayCompatibility($this->baseWidth, $this->baseHeight, $this->allowedWidthMin, $this->allowedWidthMax, $this->allowedHeightMin, $this->allowedHeightMax, null, $this->aspectRatioTolerance, $this->displayCheckWidth, $this->displayCheckHeight);
+        $this->displayCheckResult = ContentDimensionValidator::evaluateDisplayCompatibility($this->baseWidth, $this->baseHeight, $this->allowedWidthMin, $this->allowedWidthMax, $this->allowedHeightMin, $this->allowedHeightMax, null, $this->aspectRatioTolerance, $this->displayCheckWidth, $this->displayCheckHeight, $this->rotation);
     }
 
     public function save(): mixed
@@ -257,6 +272,7 @@ new #[Title('Content settings')] class extends Component
                     <flux:heading size="lg">{{ __('Display validation') }}</flux:heading>
                     <flux:subheading>
                         {{ __('Check whether a display fits the current content settings. This does not change those settings.') }}
+                        {{ __('Dimensions and ratios in the result are shown in content orientation.') }}
                     </flux:subheading>
                 </div>
 
@@ -310,19 +326,19 @@ new #[Title('Content settings')] class extends Component
                         </dl>
                         @if (!$displayCheckResult['compatible'])
                             <ul class="list-inside list-disc space-y-1 text-sm text-red-700 dark:text-red-400">
-                                @if ($displayCheckWidth < $allowedWidthMin)
+                                @if ($this->orientedDisplayWidth() < $allowedWidthMin)
                                     <li>{{ __('Display width too low; min. :min px allowed.', ['min' => $allowedWidthMin]) }}
                                     </li>
                                 @endif
-                                @if ($displayCheckWidth > $allowedWidthMax)
+                                @if ($this->orientedDisplayWidth() > $allowedWidthMax)
                                     <li>{{ __('Display width too high; max. :max px allowed.', ['max' => $allowedWidthMax]) }}
                                     </li>
                                 @endif
-                                @if ($displayCheckHeight < $allowedHeightMin)
+                                @if ($this->orientedDisplayHeight() < $allowedHeightMin)
                                     <li>{{ __('Display height too low; min. :min px allowed.', ['min' => $allowedHeightMin]) }}
                                     </li>
                                 @endif
-                                @if ($displayCheckHeight > $allowedHeightMax)
+                                @if ($this->orientedDisplayHeight() > $allowedHeightMax)
                                     <li>{{ __('Display height too high; max. :max px allowed.', ['max' => $allowedHeightMax]) }}
                                     </li>
                                 @endif

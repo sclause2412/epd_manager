@@ -11,7 +11,10 @@ final class ImageProcessor
 {
     private const HEADER_SIZE = 5;
 
-    public function __construct(private readonly RasterPainter $painter) {}
+    public function __construct(
+        private readonly RasterPainter $painter,
+        private readonly Epd2Encoder $encoder,
+    ) {}
 
     public static function planeSize(int $width, int $height): int
     {
@@ -35,37 +38,15 @@ final class ImageProcessor
         $image = $this->painter->readPng($pngPath);
         throw_if($image->width() !== $width || $image->height() !== $height, RuntimeException::class, 'Generated PNG has the wrong dimensions.');
 
-        $planeSize = self::planeSize($width, $height);
-        $planes = [];
-        foreach ($colors as $color) {
-            $planes[$color] = str_repeat("\0", $planeSize);
-        }
+        throw_if(count(array_unique($colors)) !== count($colors), RuntimeException::class, 'Duplicate EPD2 colors are not supported.');
+        $colorPlanes = array_flip(array_values($colors));
         $palette = $this->palette();
 
-        for ($y = 0; $y < $height; $y++) {
-            for ($x = 0; $x < $width; $x++) {
-                $rgb = $image->rgb($x, $y);
-                $red = ($rgb >> 16) & 0xFF;
-                $green = ($rgb >> 8) & 0xFF;
-                $blue = $rgb & 0xFF;
-                $matchedColor = $this->nearestColor($red, $green, $blue, $palette);
+        $binary = $this->encoder->encode($image, count($colors), function (int $rgb) use ($palette, $colorPlanes): ?int {
+            $matchedColor = $this->nearestColor(($rgb >> 16) & 0xFF, ($rgb >> 8) & 0xFF, $rgb & 0xFF, $palette);
 
-                if ($matchedColor === 'white' || ! isset($planes[$matchedColor])) {
-                    continue;
-                }
-
-                $pixelIndex = ($y * $width) + $x;
-                $byte = intdiv($pixelIndex, 8);
-                $bit = 1 << ($pixelIndex % 8);
-                $planes[$matchedColor][$byte] = chr(ord($planes[$matchedColor][$byte]) | $bit);
-            }
-        }
-
-        $header = pack('nnC', $width, $height, count($colors));
-        $binary = $header.implode('', array_map(
-            static fn (string $color): string => $planes[$color],
-            $colors,
-        ));
+            return $matchedColor === 'white' ? null : ($colorPlanes[$matchedColor] ?? null);
+        });
 
         throw_if(strlen($binary) !== self::totalSize($width, $height, count($colors)), RuntimeException::class, 'Generated EPD file has an invalid size.');
 

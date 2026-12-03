@@ -302,7 +302,7 @@ new #[Title('Content editor')] class extends Component
         abort_unless(is_string($userId), 403);
 
         $this->resetErrorBag('preview');
-        $png = $renderer->render(array_values($this->elements), $this->baseWidth, $this->baseHeight, $this->contentRotation, showElementBounds: $showElementBounds, language: $content->language, contentId: $content->id, showMissingImagePlaceholders: true);
+        $png = $renderer->render(array_values($this->elements), $this->baseWidth, $this->baseHeight, showElementBounds: $showElementBounds, language: $content->language, contentId: $content->id, showMissingImagePlaceholders: true);
         $this->previewWarnings = $renderer->imageWarnings();
         if ($this->previewWarnings !== []) {
             $this->addError('preview', implode(' ', $this->previewWarnings));
@@ -419,12 +419,12 @@ new #[Title('Content editor')] class extends Component
 
     public function previewWidth(): int
     {
-        return in_array($this->contentRotation, [90, 270], true) ? $this->baseHeight : $this->baseWidth;
+        return $this->baseWidth;
     }
 
     public function previewHeight(): int
     {
-        return in_array($this->contentRotation, [90, 270], true) ? $this->baseWidth : $this->baseHeight;
+        return $this->baseHeight;
     }
 
     public function previewImageUrl(): ?string
@@ -455,7 +455,7 @@ new #[Title('Content editor')] class extends Component
         $editorPreviewMissingImages = $this->previewHasMissingImages;
         $editorPreviewWarnings = $this->previewWarnings;
         $this->resetErrorBag('preview');
-        $png = $renderer->render(array_values($this->elements), $this->baseWidth, $this->baseHeight, $this->contentRotation, language: $content->language, contentId: $content->id);
+        $png = $renderer->render(array_values($this->elements), $this->baseWidth, $this->baseHeight, language: $content->language, contentId: $content->id);
         if ($renderer->imageWarnings() !== []) {
             $this->addError('preview', implode(' ', $renderer->imageWarnings()));
         }

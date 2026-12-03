@@ -38,6 +38,16 @@ test('logical content display compatibility uses base dimensions and ranges', fu
     ))->toBeFalse();
 });
 
+test('physical display dimensions are checked in content orientation', function (int $rotation, bool $compatible): void {
+    expect(ContentDimensionValidator::isCompatible(480, 800, 480, 480, 800, 800, null, 0, 800, 480, $rotation))
+        ->toBe($compatible);
+})->with([
+    'zero' => [0, false],
+    'ninety' => [90, true],
+    'one eighty' => [180, false],
+    'two seventy' => [270, true],
+]);
+
 test('compatible height ranges use the selected width aspect ratio and tolerance', function (): void {
     expect(ContentDimensionValidator::calculateCompatibleHeightRange(1920, '16:9', 0))
         ->toBe(['minimum' => 1080, 'maximum' => 1080])

@@ -14,11 +14,19 @@
     structure, `composer.json`, `package.json`, Laravel configuration,
     migrations, routes, Livewire components, Blade components, installed
     packages, tests, and existing project conventions.
-2.  **Inspect `backend-example/` first.** It is a reference
-    implementation for the e-paper display transfer protocol,
-    request/response format, authentication mechanism, hash behavior,
-    error responses, and data format. Treat it as read-only. Do not
-    modify it unless the user explicitly authorizes that change.
+2.  **Implement the backend independently.** The
+    [Auto E-Paper Display repository](https://github.com/sclause2412/auto_epaper_display)
+    defines the display-facing requirements in its
+    [HTTP interface](https://github.com/sclause2412/auto_epaper_display/blob/main/docs/EPD2-HTTP-INTERFACE.md)
+    and [EPD2 specifications](https://github.com/sclause2412/auto_epaper_display/blob/main/docs/EPD2-SPECIFICATION.md).
+    Follow those requirements for communication and image transfer. Its
+    [backend documentation](https://github.com/sclause2412/auto_epaper_display/blob/main/docs/BACKEND.md)
+    also describes requirements for independent backends.
+    The backend in that repository is only a display-testing example,
+    not a complete or fully specification-compliant implementation.
+    Do not adopt its implementation or infer internal architecture from
+    it. API-key management, internal caching, and cache/hash calculation
+    follow this project's requirements, not the example backend.
 3.  **Respect the existing starter kit.** The project uses the Laravel
     13 + Livewire 4 starter kit. Inspect its actual authentication and
     MFA implementation and use it. Do not assume a different version or
@@ -187,8 +195,9 @@ Each content must support, at minimum:
     recognizable.
 -   Width range, height range, and optional aspect-ratio constraint all
     apply together.
--   Display compatibility is determined using the **logical content
-    dimensions**, not dimensions after optical rotation.
+-   For compatibility, transform the physical display dimensions into
+    the unrotated content orientation. At 90° or 270°, exchange width
+    and height before applying the allowed ranges and aspect constraint.
 -   Maximum display dimensions: 4000 × 4000 pixels, portrait or
     landscape.
 -   Display scaling is always proportional and centered. Never stretch,
@@ -199,27 +208,28 @@ Each content must support, at minimum:
 
 ### Rotation semantics --- important
 
-Rotation is an optical/workflow aid and does not change the canonical
-logical content size or display compatibility.
+The configured base dimensions define the unrotated editor surface and
+base rendering. Content rotation changes the pixel order and dimensions
+of the final EPD2 transfer, not the editor or rendered previews.
 
-Example: - Logical content: 800 × 600. - Content rotation: 90°. - Editor
-work surface: 600 × 800 to make placement easier in the rotated
-orientation. - Logical rendering/output size remains 800 × 600. - A
-display whose logical resolution is 800 × 600 is compatible. - A 600 ×
-800 display is not automatically compatible merely because it looks
-equivalent after rotation.
+Example: - Content base dimensions: 480 × 800. - Content rotation: 90°.
+- The editor work surface, base rendering and display simulation are
+480 × 800, with text readable in portrait orientation. - The EPD2
+transfer is 800 × 480, for a landscape display that is physically
+turned. - At 0°, an 800 × 480 display is not compatible with an exact
+480 × 800 content; at 90°, it is compatible.
 
-Rules: - The editor working surface is always shown in the content's
-rotated orientation. Do not add a toggle that changes the working
-coordinate system. - The editor preview area may toggle between rotated
-and normalized views. - Views outside the editor show the rotated
-variant only. - The content overview uses the rotated preview. - Show a
+Rules: - The editor working surface uses the configured base dimensions
+and unrotated coordinates. Do not add a toggle that changes the working
+coordinate system. - Editor, final and overview previews show the
+unrotated content. - Show a
 rotation indicator in the content overview only when rotation is not 0°,
 e.g. `↻ 90°`. - Rotation must be included in relevant rendering/cache
 identity. - Coordinates and element anchors are interpreted consistently
-with the editor's rotated working surface and the canonical rendering
-transform. Document and test the transform so saved positions do not
-drift between editor and renderer.
+with the editor's unrotated working surface. For 90° the first
+transferred pixel is the top-right content pixel, followed by pixels
+down the rightmost content column. Document and test the pixel mapping
+for all rotations.
 
 ### Content status
 
@@ -809,9 +819,10 @@ the exact reference HEX from the central logical color table.
 ### QR codes and barcodes
 
 -   Render separately from normal content.
--   Normal content is rendered, rotated/scaled/palette-reduced/dithered
-    first; then QR/barcodes are placed in the final display-resolution
-    image.
+-   Normal content is rendered, scaled, palette-reduced and dithered
+    in content orientation first; QR/barcodes are then placed at the
+    final display resolution in that orientation. Rotation occurs only
+    when encoding the EPD2 transfer.
 -   Generate at actual display resolution with sharp modules/bars and
     integer module sizes.
 -   Maximize code size within its configured element area while
@@ -859,12 +870,13 @@ the exact reference HEX from the central logical color table.
 ### Rendering stages
 
 Keep these concepts separate: 1. Resolve layout and data. 2. Render the
-original/base content at exact logical base resolution. 3. Apply content
-rotation for visual orientation. 4. On display request, scale
-proportionally and center to requested display dimensions. 5. Convert
-colors to display palette. 6. Apply configured dithering. 7. Insert
-QR/barcodes at final display resolution. 8. Produce protocol-compatible
-EPD output. 9. Store/cache/deliver.
+original/base content at exact logical base resolution. 3. On display
+request, transform the display dimensions into content orientation and
+scale proportionally and center within those dimensions. 4. Convert
+colors to the display palette. 5. Apply configured dithering. 6. Insert
+QR/barcodes at that unrotated display resolution. 7. Encode the pixels
+in the rotated order and physical dimensions in protocol-compatible EPD
+output. 8. Store/cache/deliver.
 
 Important distinction: - Admin/Edit manual render requests render **only
 the original/base content** at exact base resolution, with data
@@ -880,8 +892,9 @@ pipeline as a real display request.
 -   Render only when effective data/output changes.
 -   Do not render blindly on every display request or every scheduler
     tick.
--   Hash of the final base-rendered image determines whether base
-    content changed.
+-   The shared content hash identifies the final base-rendered image,
+    content rotation, and the relevant separately rendered QR/barcode
+    data and placement. A change to any of these invalidates derived output.
 -   Library/font version changes do not force rebuild by themselves. If
     the resulting rendered image differs, the new output hash changes
     naturally.
@@ -893,30 +906,32 @@ pipeline as a real display request.
     appropriate.
 -   Reuse identical variants across displays when all effective inputs
     match.
--   Use locks and idempotent jobs to prevent duplicate concurrent
-    generation.
+-   Use locks and idempotent operations, including queued jobs, to
+    prevent duplicate concurrent generation.
 
 ### Hash behavior --- authoritative
 
--   Generate a hash only for the original/base content rendering.
--   Every display requesting the same content receives the same hash,
-    regardless of target resolution, display palette, or EPD file
-    differences.
--   Do not create per-display/per-EPD transfer hashes.
--   The hash refers to the original/base rendering.
--   If a new base render succeeds and its output is different,
+-   Generate one internal shared content hash from the original/base
+    content rendering, content rotation, and the relevant data and
+    placement of QR/barcodes rendered separately at display resolution.
+    Use it for cache identity and invalidation, not as the API image hash.
+-   The API image hash is SHA-256 of the complete EPD2 transfer body,
+    including its header, as required by the display protocol. Different
+    display variants can therefore have different API image hashes.
+-   If a new base render succeeds and its image, rotation or relevant
+    QR/barcode data and placement are different,
     invalidate/delete all derived display variants and EPD files;
     regenerate on demand.
 -   If base rendering fails, retain the previous successful base
     rendering and all its derived variants.
--   Do not treat the simplified hash logic in `backend-example/` as the
-    complete internal content-cache design; preserve its API
-    compatibility while implementing the above internal rule.
+-   Implement the internal cache and hash rules independently of the
+    example backend while preserving the required display-facing hash.
 
 ### Derived cache lifecycle
 
--   On successful new base render, invalidate/delete all derived display
-    variants and EPD files, regardless of last use.
+-   When a successful new base render changes the shared content hash,
+    invalidate/delete all derived display variants and EPD files,
+    regardless of last use.
 -   Do this only after new base rendering succeeds.
 -   On failed new base render, keep last-good base output and all
     derived variants.
@@ -929,15 +944,19 @@ pipeline as a real display request.
 -   Last successful overview preview remains while inactive.
 -   Display variants/EPD files expire after 10 days without access.
 -   Same variant may be reused across multiple displays.
--   If concurrent requests need the same missing variant, one job
-    generates it and others wait.
--   Wait up to 30 seconds; on timeout send protocol-compliant temporary
-    error, allowing the display to retry. Do not cancel the underlying
-    generation.
+-   A display request generates a missing variant directly rather than
+    requiring a queued job for the normal case.
+-   If concurrent requests need the same missing variant, only one
+    request generates it; the others wait and reuse that result. Variant
+    identity includes all effective inputs, not just display dimensions.
+-   Waiting requests wait up to 30 seconds; on timeout send a
+    protocol-compliant temporary error, allowing the display to retry.
+    A waiting request timing out must not cancel the generation.
 -   Variant failures use central queue/retry system. After retries
     exhausted, log and notify under global error rules; keep base
     rendering.
--   Display requests receive High queue priority.
+-   Queued display-triggered work, including retries, receives High
+    queue priority.
 -   No additional server-side retry/cooldown; displays themselves wait
     one hour after five failed attempts.
 
@@ -947,8 +966,11 @@ pipeline as a real display request.
     only creates the base rendering.
 -   Editor preview is an explicit user action and follows preview/save
     contract in section 9.
--   Overview preview is a server-side cached image of the last
-    successful base render, displayed rotated.
+-   Overview preview is a separate server-side cached, unrotated
+    composition of the last successful base render and its separately
+    rendered QR/barcodes. The base render itself remains free of
+    QR/barcodes and is used by the display pipeline, not replaced by
+    this preview composition.
 -   Overview preview is updated only after successful render.
     Running/failed renders retain previous good preview.
 -   Tiles use contain/fit without distortion, same tile dimensions, and
@@ -1036,7 +1058,7 @@ pipeline as a real display request.
     perceptual nearest-color selection.
 -   Do not distribute Delta E directly as a vector in error diffusion;
     use an appropriate linear color-space method for error diffusion.
--   Ordered dithering uses a threshold matrix.
+-   Ordered dithering uses a 4 × 4 Bayer threshold matrix.
 -   Test experimentally against e-paper reference images.
 -   Transparency compositing occurs before color reduction.
 -   QR/barcodes are separate, sharp, and not dithered.
@@ -1045,17 +1067,30 @@ pipeline as a real display request.
 
 ### Protocol compatibility
 
--   `backend-example/` is the authoritative reference for API
-    request/response, API-key authentication, content ID, hash, status
-    codes, and error responses.
+-   The [Auto E-Paper Display HTTP interface](https://github.com/sclause2412/auto_epaper_display/blob/main/docs/EPD2-HTTP-INTERFACE.md)
+    and [EPD2 specifications](https://github.com/sclause2412/auto_epaper_display/blob/main/docs/EPD2-SPECIFICATION.md)
+    define the display-facing request/response, authentication transfer,
+    image format, hash, status codes, and error responses. Follow the
+    applicable requirements for independent backends in the
+    [backend documentation](https://github.com/sclause2412/auto_epaper_display/blob/main/docs/BACKEND.md).
+-   Implement API-key management, content management, and internal
+    cache/hash calculation independently according to this project's
+    requirements. Do not copy the example backend's implementation or
+    treat its internal behavior or example content IDs as requirements.
+-   Exception: the 64-character `response_id` also identifies the
+    rendered image version. It must not identify different EPD2 bodies
+    after content changes. Invalidated response IDs may return the
+    protocol's unknown-response error; they must never deliver a
+    different version.
 -   Do not add or change public API behavior without explicit approval.
--   API key transfer/authentication uses only the existing mechanism.
--   Invalid content ID/key behavior follows the reference exactly.
+-   API key transfer uses the mechanism defined by the HTTP interface;
+    internal key management follows this project's requirements.
+-   Invalid content ID/key responses follow the HTTP interface.
 -   Invalid, inactive, and deleted keys return the same outward
-    authentication error as required by the reference; log the actual
+    authentication error as required by the HTTP interface; log the actual
     internal cause.
--   Add integration tests comparing Laravel API behavior to reference
-    examples and expected cases.
+-   Add integration tests for display-facing behavior against the
+    protocol requirements, not the example backend's implementation.
 -   HTTP/HTTPS, redirects, secure cookies, URL generation, and trusted
     proxies follow Laravel/server configuration. The operator controls
     server HTTP-to-HTTPS configuration.
@@ -1068,6 +1103,11 @@ pipeline as a real display request.
     assigned keys.
 -   Only Admin can create keys, edit key metadata, delete/revoke, and
     activate/deactivate.
+-   As an explicitly approved operational exception, a server operator
+    may create and assign a test key using the one-time Artisan
+    provisioning command. Server access authorizes this command; the
+    generated key is displayed once and must never be logged. This does
+    not change the authorization requirements for the web interface.
 -   Admin and Setup can reveal full key values only after valid
     Elevation, and only for keys assigned to contents they can access
     (Admin can access all).
@@ -1118,6 +1158,9 @@ pipeline as a real display request.
     security thresholds; not Admin-configurable.
 -   Combine IP and key limits; unknown/invalid key requests are
     IP-limited.
+-   Limit invalid attempts to 20 per IP and 10 per known key per minute.
+    Preserve the protocol's `403` authentication response after a limit
+    is reached; valid credentials must remain usable.
 -   Log suspicious bursts.
 -   Do not throttle successful requests due to invalid-attempt limits.
 -   Do not add an extra server retry/cooldown policy beyond the defined
@@ -1334,7 +1377,7 @@ content timezone remain independent.
 
 -   Use Laravel Queue.
 -   Priorities:
-    -   High: display requests and immediate display-triggered work.
+    -   High: queued display-triggered work, including retries.
     -   Normal: manual base render and normal data-source updates.
     -   Low: mass rebuild, cleanup, maintenance.
 -   Configure worker counts separately per priority.
@@ -1355,8 +1398,9 @@ content timezone remain independent.
     critical rendering failures immediately.
 -   Email includes content link, short error, timestamp, and failed
     attempt count; no secrets.
--   Recovery/clearance email goes to the same prior recipients when
-    resolved.
+-   Recovery/clearance email goes to prior recipients who still have
+    access when resolved. Do not send reminders or recovery emails to
+    Edit users whose content assignment has been removed.
 -   Repeat unresolved error emails using centrally configurable rate
     limiter; defaults: critical every 4 hours, other errors every 24
     hours. No per-user interval.
@@ -1391,9 +1435,9 @@ content timezone remain independent.
 -   Admin overview additionally identifies orphaned contents and reason.
 -   Inactive contents remain visible with badge/filter.
 -   Table and tile/grid modes; save preference per user.
--   Tiles are same size and show last successful base-render preview,
-    rotated. Fit/contain without distortion, neutral fill/placeholder
-    when absent.
+-   Tiles are same size and show the last successful unrotated overview
+    preview, including separately composited QR/barcodes. Fit/contain
+    without distortion, neutral fill/placeholder when absent.
 -   Preview cache is shared among users who have access and updates only
     after successful render.
 -   Do not show resolution or rotation values in overview.
@@ -1593,8 +1637,8 @@ Unknown display colors.
 -   Include all major element types and pipeline stages.
 -   Ensure one-pixel geometry remains one pixel where configured.
 -   Ensure no global supersampling blurs pixel-perfect content.
--   Verify rotation coordinate transforms and logical-size
-    compatibility.
+-   Verify rotation coordinate transforms and display-size compatibility
+    after rotation.
 -   Verify palette conversion/dithering and sharp undithered
     QR/barcodes.
 -   Verify transparency and removal of embedded color-profile metadata.
@@ -1603,14 +1647,19 @@ Unknown display colors.
 
 ### API acceptance tests
 
--   Compare request/response and error cases to `backend-example/`.
+-   Verify request/response and error cases against the Auto E-Paper Display
+    HTTP interface and applicable EPD2 specifications.
 -   Verify API key/content ID validation, exact protocol status/error
     behavior, and hash semantics.
--   Verify all displays for one content receive the same base-render
-    hash.
--   Verify no per-EPD transfer hash is introduced.
--   Verify inactive content and invalid key behavior matches the
-    reference.
+-   Verify the internal shared content hash changes after a QR/barcode-only
+    change and is independent of the requested display variant.
+-   Verify the API image hash equals SHA-256 of the exact EPD2 body,
+    including the header, for every display variant.
+-   Verify a missing display variant is generated directly and concurrent
+    requests for identical effective inputs perform only one generation
+    and reuse its result.
+-   Verify inactive content and invalid key responses comply with the
+    HTTP interface and this project's requirements.
 
 ### Security acceptance tests
 
@@ -1662,17 +1711,16 @@ shared element templates. - Content version history or restore. - A
 content recycle bin. - Local or server-side editor autosave/drafts. -
 WebSockets. - Manual per-source refresh buttons or individual source
 cache clearing. - Public API endpoints beyond the existing display
-protocol. - Display-specific hashes for EPD files. - Mandatory Imagick
+protocol. - Mandatory Imagick
 or libvips. - Global supersampling/downsampling as the standard
-rendering method. - Direct SQL. - Hidden automatic preview generation. - Any change
-to `backend-example/` without explicit authorization.
+rendering method. - Direct SQL. - Hidden automatic preview generation.
 
 ## 23. Implementation priority and delivery discipline
 
 Implement in dependency-aware stages, not as one large untested change:
 
-1.  Repository/starter-kit/backend-example analysis and architecture
-    map.
+1.  Repository/starter-kit and Auto E-Paper Display protocol analysis
+    and architecture map.
 2.  Authentication, user model, permissions, policies, MFA/elevation,
     sessions, and audit foundation.
 3.  Content domain, assignments, tags, CRUD, duplication, and

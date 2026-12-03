@@ -41,6 +41,10 @@ new #[Title('Setup')] class extends Component
                     </div>
                     <dl class="mt-4 grid grid-cols-2 gap-3 text-sm">
                         <div>
+                            <dt class="text-zinc-500">{{ __('Content ID') }}</dt>
+                            <dd>{{ $content->content_id }}</dd>
+                        </div>
+                        <div>
                             <dt class="text-zinc-500">{{ __('Base') }}</dt>
                             <dd>{{ $content->base_width }} × {{ $content->base_height }}</dd>
                         </div>

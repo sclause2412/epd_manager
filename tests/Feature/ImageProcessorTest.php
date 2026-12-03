@@ -2,12 +2,11 @@
 
 declare(strict_types=1);
 
-use App\Services\Epd2\ExampleImageRenderer;
+use App\Services\Epd2\ContentLayoutRenderer;
 use App\Services\Epd2\ImageProcessor;
 use App\Services\Epd2\RasterPainter;
 use App\Support\LogicalColors;
 use Illuminate\Support\Facades\File;
-use Illuminate\Support\Facades\Storage;
 use Intervention\Image\Format;
 use Intervention\Image\Interfaces\ImageManagerInterface;
 
@@ -103,7 +102,7 @@ test('raster shapes reject unknown shape types', function (): void {
         ->toThrow(RuntimeException::class, 'Invalid raster shape.');
 });
 
-test('scaled bitmap text preserves the legacy example display pixels', function (): void {
+test('scaled bitmap text preserves rendered pixels', function (): void {
     $image = resolve(RasterPainter::class)->bitmapText('Hello', 'black');
 
     $image->resizeNearest(23, 8);
@@ -118,27 +117,31 @@ test('scaled bitmap text preserves the legacy example display pixels', function 
     expect(hash('sha256', $pixels))->toBe('5bd36ddc7e3e90fb27f7677581b968a61b665a1237ba3a193595270e20717f7a');
 });
 
-test('example rendering writes valid PNGs for supported display colors', function (int $contentId, array $colors): void {
-    Storage::fake('local');
-    $path = Storage::disk('local')->path('example.png');
-
-    try {
-        resolve(ExampleImageRenderer::class)->render($path, $contentId, 120, 80, $colors);
-
-        expect(file_get_contents($path))->toStartWith("\x89PNG\r\n\x1a\n");
-    } finally {
-        File::delete($path);
+test('content rendering produces valid PNGs for supported colors', function (array $colors): void {
+    $elements = [];
+    foreach ($colors as $index => $color) {
+        $elements[] = [
+            'type' => 'shape',
+            'x' => $index * 10,
+            'width' => 10,
+            'height' => 10,
+            'settings' => ['fill_color' => $color, 'stroke_width' => 0],
+        ];
     }
+
+    $png = resolve(ContentLayoutRenderer::class)->render($elements, 120, 80);
+
+    expect($png)->toStartWith("\x89PNG\r\n\x1a\n");
 })->with([
-    'single black color' => [0, ['black']],
-    'single red color' => [1, ['red']],
-    'single yellow color' => [0, ['yellow']],
-    'multiple colors' => [1, ['black', 'red']],
+    'single black color' => [['black']],
+    'single red color' => [['red']],
+    'single yellow color' => [['yellow']],
+    'multiple colors' => [['black', 'red']],
 ]);
 
-test('example rendering rejects invalid dimensions', function (): void {
-    expect(fn () => resolve(ExampleImageRenderer::class)->render('unused.png', 0, 0, 80, ['black']))
-        ->toThrow(RuntimeException::class, 'Invalid example image dimensions.');
+test('content rendering rejects invalid dimensions', function (): void {
+    expect(fn () => resolve(ContentLayoutRenderer::class)->render([], 0, 80))
+        ->toThrow(InvalidArgumentException::class, 'Logical content dimensions must be between 1 and 4000 pixels.');
 });
 
 test('pixel reads preserve RGB under transparency and reflect subsequent drawing', function (): void {

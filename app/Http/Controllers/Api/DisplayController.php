@@ -4,173 +4,137 @@ declare(strict_types=1);
 
 namespace App\Http\Controllers\Api;
 
+use App\Exceptions\BaseRenderSizeExceeded;
+use App\Exceptions\DisplayDimensionsIncompatible;
+use App\Exceptions\DisplayRenderSizeExceeded;
 use App\Http\Controllers\Controller;
-use App\Models\DisplayApiKey;
-use App\Services\Epd2\ExampleImageRenderer;
-use App\Services\Epd2\ImageProcessor;
+use App\Jobs\RenderDisplayVariant;
+use App\Models\Content;
+// use App\Models\DisplayApiKey;
+use App\Models\DisplayVariant;
+use App\Services\Epd2\BaseRenderProblems;
+use App\Services\Epd2\DisplayVariantCache;
+use App\Support\ContentDimensionValidator;
+use App\Support\LogicalColors;
+use Illuminate\Contracts\Cache\LockTimeoutException;
+// use Illuminate\Contracts\Database\Query\Builder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
 use Illuminate\Support\Facades\Cache;
-use Illuminate\Support\Facades\File;
-use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\RateLimiter;
 use RuntimeException;
+use Throwable;
 
 final class DisplayController extends Controller
 {
-    public function __invoke(
-        Request $request,
-        ExampleImageRenderer $renderer,
-        ImageProcessor $processor,
-    ): Response|JsonResponse {
-        return str_ends_with($request->path(), 'api/display/image')
-            ? $this->image($request)
-            : $this->current($request, $renderer, $processor);
-    }
-
-    private function current(
-        Request $request,
-        ExampleImageRenderer $renderer,
-        ImageProcessor $processor,
-    ): JsonResponse {
+    public function index(Request $request, DisplayVariantCache $cache, BaseRenderProblems $problems): JsonResponse
+    {
         if (! $this->hasValidApiKey($request)) {
             return $this->jsonError('Forbidden', 403);
         }
 
-        $contentValue = $this->parameter($request, ['CONTENT_ID', 'content_id']);
+        $contentId = $this->parameter($request, ['CONTENT_ID', 'content_id']);
         $widthValue = $this->parameter($request, ['WIDTH', 'width', 'display_width']);
         $heightValue = $this->parameter($request, ['HEIGHT', 'height', 'display_height']);
         $colorsValue = $this->parameter($request, ['COLORS', 'colors', 'color_config', 'display_colors']);
-
-        if (
-            $contentValue === null
-            || ! preg_match('/^(0|[1-9][0-9]*)$/', $contentValue)
-            || $widthValue === null
-            || ! preg_match('/^[1-9][0-9]*$/', $widthValue)
-            || $heightValue === null
-            || ! preg_match('/^[1-9][0-9]*$/', $heightValue)
-            || $colorsValue === null
+        $versionValue = $this->parameter($request, ['VERSION', 'version']);
+        $version = 1;
+        if ($this->hasParameter($request, ['VERSION', 'version'])) {
+            if (! is_string($versionValue) || ! preg_match('/^[12]$/', $versionValue)) {
+                return $this->jsonError('Bad Request', 400);
+            }
+            $version = (int) $versionValue;
+        }
+        if ($contentId === null || ! preg_match('/^(0|[1-9][0-9]*)$/', $contentId)
+            || strlen($contentId) > strlen((string) PHP_INT_MAX)
+            || (strlen($contentId) === strlen((string) PHP_INT_MAX) && strcmp($contentId, (string) PHP_INT_MAX) > 0)
+            || $widthValue === null || ! preg_match('/^[1-9][0-9]*$/', $widthValue)
+            || $heightValue === null || ! preg_match('/^[1-9][0-9]*$/', $heightValue)
+            || strlen($widthValue) > 4 || strlen($heightValue) > 4
+            || (int) $widthValue > 4000 || (int) $heightValue > 4000 || $colorsValue === null
         ) {
             return $this->jsonError('Bad Request', 400);
         }
-
-        $contentId = (int) $contentValue;
-        $width = (int) $widthValue;
-        $height = (int) $heightValue;
-
-        if (! in_array($contentId, [0, 1], true)) {
+        $names = array_map(fn (string $name): string => strtolower(trim($name)), explode('|', $colorsValue));
+        if (count($names) > 255 || in_array('', $names, true) || count(array_unique($names)) !== count($names)) {
+            return $this->jsonError('Bad Request', 400);
+        }
+        $content = Content::query()->where('content_id', $contentId)->where('active', true)
+            // Restore assigned active key authorization before final deployment.
+            // ->whereHas('displayApiKeys', fn (Builder $query) => $query->whereKey($key->id)->where('active', true))
+            ->first();
+        if ($content === null) {
             return $this->jsonError('Not Found', 404);
         }
-
-        if ($width > 4000 || $height > 4000) {
+        $width = (int) $widthValue;
+        $height = (int) $heightValue;
+        if (! ContentDimensionValidator::isCompatible(
+            $content->base_width, $content->base_height,
+            $content->allowed_width_min, $content->allowed_width_max,
+            $content->allowed_height_min, $content->allowed_height_max,
+            $content->aspect_ratio, (float) $content->aspect_ratio_tolerance,
+            $width, $height, $content->rotation,
+        )) {
             return $this->jsonError('Bad Request', 400);
         }
-
-        $colorNames = explode('|', $colorsValue);
-        if (count($colorNames) > 255) {
-            return $this->jsonError('Bad Request', 400);
-        }
-
         $colors = [];
-        foreach ($colorNames as $colorName) {
-            $colorName = strtolower(trim($colorName));
-            if ($colorName === '' || in_array($colorName, $colors, true)) {
-                return $this->jsonError('Bad Request', 400);
+        foreach ($names as $name) {
+            $colors[] = LogicalColors::REFERENCE_HEX[$name] ?? null;
+            if (! isset(LogicalColors::REFERENCE_HEX[$name])) {
+                $logKey = hash('sha256', $content->id.':'.$name);
+                if (Cache::add('unknown-display-color:'.$logKey, true, 3600)) {
+                    Log::warning('Unknown display color.', ['content_id' => $content->id, 'color' => $name]);
+                }
             }
-
-            if (! in_array($colorName, ['white', 'black', 'red', 'yellow'], true)) {
-                return $this->jsonError('Bad Request', 400);
-            }
-
-            $colors[] = $colorName;
         }
-
-        if (count($colors) === 1 && ! in_array($colors[0], ['black', 'red'], true)) {
-            return $this->jsonError('Bad Request', 400);
-        }
-
-        $canonicalColors = implode('|', $colors);
-        $canonical = 'content_id='.$contentId
-            .'|width='.$width
-            .'|height='.$height
-            .'|colors='.$canonicalColors;
-        $responseId = hash('sha256', $canonical);
-
+        $requestKey = DisplayVariantCache::requestKey($content->id, $width, $height, $names, $colors, $version);
         try {
-            $cacheDirectory = Storage::disk('local')->path('epd2');
-            throw_if(! is_dir($cacheDirectory) && ! mkdir($cacheDirectory, 0777, true) && ! is_dir($cacheDirectory), RuntimeException::class, 'Could not create image cache directory.');
-
-            $today = date('Y-m-d');
-            $colorKey = hash('sha256', $canonicalColors);
-            $baseName = 'epd2-'.$contentId.'-'.$width.'x'.$height.'-'.substr($colorKey, 0, 16).'-'.$today;
-            $pngPath = $cacheDirectory.'/'.$baseName.'.png';
-            $epdPath = $cacheDirectory.'/'.$baseName.'.epd';
-
-            if (! is_file($epdPath) || $this->epdSize($epdPath) !== ImageProcessor::totalSize($width, $height, count($colors))) {
-                $temporaryPng = $cacheDirectory.'/'.$baseName.'.tmp.'.bin2hex(random_bytes(6)).'.png';
-                $temporaryEpd = $cacheDirectory.'/'.$baseName.'.tmp.'.bin2hex(random_bytes(6)).'.epd';
-
-                try {
-                    $renderer->render($temporaryPng, $contentId, $width, $height, $colors);
-                    $binary = $processor->process($temporaryPng, $width, $height, $colors);
-
-                    throw_if(file_put_contents($temporaryEpd, $binary) !== strlen($binary), RuntimeException::class, 'Could not write generated EPD file.');
-
-                    throw_if(! rename($temporaryPng, $pngPath) || ! rename($temporaryEpd, $epdPath), RuntimeException::class, 'Could not publish generated image cache files.');
-                } finally {
-                    foreach ([$temporaryPng, $temporaryEpd] as $temporaryPath) {
-                        if (is_file($temporaryPath)) {
-                            File::delete($temporaryPath);
-                        }
-                    }
-                }
+            $variant = $cache->generate($content, $width, $height, $names, $colors, $version);
+            if ($cache->checkedBase()) {
+                $problems->resolve($content->id);
             }
-
-            $binary = file_get_contents($epdPath);
-            throw_if($binary === false, RuntimeException::class, 'Could not read generated EPD file.');
-
-            $this->validateEpd2($binary, $width, $height, count($colors));
-            $hash = hash('sha256', $binary);
-            $mapping = [
-                'response_id' => $responseId,
-                'content_id' => $contentId,
-                'width' => $width,
-                'height' => $height,
-                'colors' => $colors,
-                'epd_file' => basename($epdPath),
-            ];
-
-            Cache::forever('epd2.response.'.$responseId, $mapping);
-            $mappingDirectory = $cacheDirectory.'/responses';
-            throw_if(! is_dir($mappingDirectory) && ! mkdir($mappingDirectory, 0777, true) && ! is_dir($mappingDirectory), RuntimeException::class, 'Could not create response cache directory.');
-            $mappingPath = $mappingDirectory.'/'.$responseId.'.json';
-            $temporaryMapping = $mappingPath.'.tmp.'.bin2hex(random_bytes(6));
-            if (file_put_contents($temporaryMapping, json_encode($mapping, JSON_UNESCAPED_SLASHES)) === false
-                || ! rename($temporaryMapping, $mappingPath)
-            ) {
-                if (is_file($temporaryMapping)) {
-                    File::delete($temporaryMapping);
-                }
-                throw new RuntimeException('Could not publish response mapping.');
-            }
-        } catch (RuntimeException $exception) {
+            $problems->resolveVariant($content->id, $requestKey);
+        } catch (LockTimeoutException) {
+            return $this->jsonError('Internal Server Error', 500);
+        } catch (DisplayDimensionsIncompatible $exception) {
             report($exception);
+
+            return $this->jsonError('Bad Request', 400);
+        } catch (Throwable $exception) {
+            report($exception);
+            if ($exception instanceof BaseRenderSizeExceeded) {
+                $problems->record($content->id, true, 1);
+            } elseif ($exception instanceof DisplayRenderSizeExceeded) {
+                $problems->recordVariant($content->id, $requestKey, true, 1);
+            }
+            dispatch(new RenderDisplayVariant($content->id, $width, $height, $names, $colors, $version));
 
             return $this->jsonError('Internal Server Error', 500);
         }
+        if (! Content::query()->whereKey($content->id)->where('active', true)
+            // ->whereHas('displayApiKeys', fn (Builder $query) => $query->whereKey($key->id)->where('active', true))
+            ->exists()) {
+            return $this->jsonError('Not Found', 404);
+        }
+        // $key->last_successful_use_at = now();
+        // $key->save();
 
         return response()->json([
-            'hash' => $hash,
-            'response_id' => $responseId,
-            'width' => $width,
-            'height' => $height,
+            'hash' => $variant->body_hash,
+            'response_id' => $variant->response_id,
+            'width' => $variant->width,
+            'height' => $variant->height,
             'format' => 'EPD2',
-            'size' => strlen($binary),
-            'url' => '/api/display/image',
+            'version' => $variant->version,
+            'size' => $variant->size,
+            'url' => route('api.display.image', absolute: false),
         ]);
     }
 
-    private function image(Request $request): Response|JsonResponse
+    public function show(Request $request, DisplayVariantCache $cache): Response|JsonResponse
     {
         if (! $this->hasValidApiKey($request)) {
             return $this->jsonError('Forbidden', 403);
@@ -180,89 +144,89 @@ final class DisplayController extends Controller
         if ($responseId === null || ! preg_match('/^[a-f0-9]{64}$/', $responseId)) {
             return $this->jsonError('Not Found', 404);
         }
+        $variant = DisplayVariant::query()->where('response_id', $responseId)->first();
+        if ($variant === null) {
+            return $this->jsonError('Not Found', 404);
+        }
 
-        $mapping = Cache::get('epd2.response.'.$responseId);
-        if (! is_array($mapping)) {
-            $mappingPath = Storage::disk('local')->path('epd2/responses/'.$responseId.'.json');
-            if (! is_file($mappingPath)) {
+        return DB::transaction(function () use ($request, $cache, $variant): Response|JsonResponse {
+            $content = Content::query()->whereKey($variant->content_id)->where('active', true)
+                // ->whereHas('displayApiKeys', fn (Builder $query) => $query->whereKey($key->id)->where('active', true))
+                ->lockForUpdate()->first();
+            $variant = DisplayVariant::query()->whereKey($variant->id)->where('response_id', $variant->response_id)->first();
+            if ($content === null || $variant === null) {
                 return $this->jsonError('Not Found', 404);
             }
-            $mapping = json_decode((string) file_get_contents($mappingPath), true);
-        }
+            try {
+                $body = $cache->body($variant);
+            } catch (RuntimeException $exception) {
+                report($exception);
 
-        if (
-            ! is_array($mapping)
-            || ($mapping['response_id'] ?? null) !== $responseId
-            || ! is_string($mapping['epd_file'] ?? null)
-            || ! is_int($mapping['width'] ?? null)
-            || ! is_int($mapping['height'] ?? null)
-            || ! is_array($mapping['colors'] ?? null)
-        ) {
-            return $this->jsonError('Not Found', 404);
-        }
-
-        $epdPath = Storage::disk('local')->path('epd2/'.basename($mapping['epd_file']));
-        if (! is_file($epdPath)) {
-            return $this->jsonError('Not Found', 404);
-        }
-
-        $binary = file_get_contents($epdPath);
-        if ($binary === false) {
-            return $this->jsonError('Internal Server Error', 500);
-        }
-
-        try {
-            $this->validateEpd2($binary, $mapping['width'], $mapping['height'], count($mapping['colors']));
-        } catch (RuntimeException $exception) {
-            report($exception);
-
-            return $this->jsonError('Internal Server Error', 500);
-        }
-
-        $hash = hash('sha256', $binary);
-        $etag = '"'.$hash.'"';
-        $matches = false;
-        foreach (explode(',', (string) $request->header('If-None-Match', '')) as $candidate) {
-            $candidate = trim($candidate);
-            if ($candidate === '*' || $candidate === $etag || $candidate === $hash) {
-                $matches = true;
-                break;
+                return $this->jsonError('Internal Server Error', 500);
             }
-        }
+            $variant->last_accessed_at = now();
+            $variant->save();
+            // $key->last_successful_use_at = now();
+            // $key->save();
+            $etag = '"'.$variant->body_hash.'"';
+            foreach (explode(',', (string) $request->header('If-None-Match', '')) as $candidate) {
+                if (in_array(trim($candidate), ['*', $etag, $variant->body_hash], true)) {
+                    return response('', 304)->header('ETag', $etag);
+                }
+            }
 
-        if ($matches) {
-            return response('', 304)->header('ETag', $etag);
-        }
-
-        return response($binary, 200, [
-            'Content-Type' => 'application/octet-stream',
-            'Content-Length' => (string) strlen($binary),
-            'ETag' => $etag,
-        ]);
+            return response($body, 200, [
+                'Content-Type' => 'application/octet-stream',
+                'Content-Length' => (string) strlen($body),
+                'ETag' => $etag,
+            ]);
+        });
     }
 
     private function hasValidApiKey(Request $request): bool
     {
         $provided = $request->header('X-API-Key');
-
         if ($provided === null && $request->isMethod('POST')) {
-            $providedValue = $request->input('API_KEY', $request->input('api_key'));
-            $provided = is_string($providedValue) ? $providedValue : null;
+            $provided = $request->input('API_KEY', $request->input('api_key'));
+        }
+        // TEMPORARY TEST ONLY: Remove this fixed key and restore database authentication
+        // and content assignments before final deployment. This key is not a security measure.
+        /*
+        if (is_string($provided) && $provided !== '') {
+            $key = DisplayApiKey::query()->where('key_hash', hash('sha256', $provided))->first();
+            if ($key !== null && $key->active && hash_equals($key->key_hash, hash('sha256', $provided))) {
+                return true;
+            }
+        }
+        */
+        if (is_string($provided) && hash_equals('00000000000000000000000000000000', $provided)) {
+            return true;
         }
 
-        if (! is_string($provided) || $provided === '') {
+        $ipKey = 'display-auth:ip:'.hash('sha256', (string) $request->ip());
+        // Restore the per-key limit along with database authentication.
+        // $keyLimit = $key === null ? null : 'display-auth:key:'.$key->id;
+        if (RateLimiter::tooManyAttempts($ipKey, 20)
+            // || ($keyLimit !== null && RateLimiter::tooManyAttempts($keyLimit, 10))
+        ) {
+            if (Cache::add('display-auth:warning:'.$ipKey, true, 60)) {
+                Log::notice('Display authentication rate limit exceeded.', ['ip' => $request->ip()]);
+            }
+
             return false;
         }
+        RateLimiter::hit($ipKey, 60);
+        // if ($keyLimit !== null) {
+        //     RateLimiter::hit($keyLimit, 60);
+        // }
+        Log::warning('Display authentication failed.', [
+            'reason' => ! is_string($provided) || $provided === '' ? 'missing key' : 'unknown key',
+        ]);
 
-        return DisplayApiKey::query()
-            ->where('active', true)
-            ->where('key_hash', hash('sha256', $provided))
-            ->exists();
+        return false;
     }
 
-    /**
-     * @param  array<int, string>  $names
-     */
+    /** @param list<string> $names */
     private function parameter(Request $request, array $names): ?string
     {
         foreach ($names as $name) {
@@ -278,23 +242,16 @@ final class DisplayController extends Controller
         return null;
     }
 
-    private function epdSize(string $path): int
+    /** @param list<string> $names */
+    private function hasParameter(Request $request, array $names): bool
     {
-        $size = filesize($path);
+        foreach ($names as $name) {
+            if ($request->exists($name)) {
+                return true;
+            }
+        }
 
-        return is_int($size) ? $size : -1;
-    }
-
-    private function validateEpd2(string $binary, int $width, int $height, int $colorCount): void
-    {
-        $expected = ImageProcessor::totalSize($width, $height, $colorCount);
-        throw_if(strlen($binary) !== $expected, RuntimeException::class, 'Generated EPD file has an invalid size.');
-
-        $values = unpack('nwidth/nheight/Ccount', substr($binary, 0, 5));
-        throw_if($values === false
-        || $values['width'] !== $width
-        || $values['height'] !== $height
-        || $values['count'] !== $colorCount, RuntimeException::class, 'Generated EPD file has an invalid header.');
+        return false;
     }
 
     private function jsonError(string $message, int $status): JsonResponse

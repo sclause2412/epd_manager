@@ -2,16 +2,58 @@
 
 The editor supports text, date/time, shapes, images, Lucide icons, QR codes,
 and barcodes. Weather, calendar, and news elements currently render
-placeholders. The display API still serves example images rather than editor
-layouts; see [Display API](display-api.md).
+placeholders. The display API serves managed layouts; see
+[Display API](display-api.md) for current limitations.
 
 ## Preview and rendering
 
-Content previews and the example display API use the project-owned
+Content previews use the project-owned
 `RasterPainter` and `RasterImage` contracts, implemented with Intervention
 Image and GD. GD with FreeType is required. Managed fonts under
 `resources/fonts/` include Lato, Tinos, and Cousine, with regular, bold,
 italic, and bold-italic variants and their SIL Open Font Licenses.
+
+On the content detail page, assigned editors and administrators can manually
+render the saved layout at its logical base resolution. The last successful
+PNG and its shared content hash are stored privately; a failure leaves that
+render intact. The hash covers the base pixels, content rotation, and the data
+and placement of separately rendered QR codes and barcodes. Manual requests
+run on the normal-priority queue. The page shows queued, running, completed,
+or failed status and checks running jobs every 60 seconds. A failed render
+keeps the previous successful image and hash. The display pipeline uses this
+render and hash. Weather, calendar, news and chart elements
+are not yet available for base rendering.
+
+The saved base render excludes QR codes and barcodes. The editor preview
+includes them, but the overview preview currently shows only the code-free
+base render. The target specification requires a separate overview preview
+that composites QR/barcodes onto the base render without changing the base
+image used by the display pipeline; this composition is not yet implemented.
+See the [rendering pipeline diagrams](display-rendering-pipeline.md).
+
+The editor, previews and base rendering use the unrotated configured
+dimensions. Rotation changes pixel order and dimensions when EPD2 output is
+encoded. The display pipeline supports proportional
+centering, CIEDE2000 palette matching, 4×4 Bayer ordered dithering, and EPD2
+rotation. Missing variants are rendered directly and shared by concurrent
+requests with identical effective inputs. Failures are retried on the high
+queue. QR/barcode composition remains outstanding; those elements are omitted
+from display output for now. The API image hash covers the complete EPD2 body
+rather than the internal shared content hash.
+The renderer resolves dates and images on each live or manual request and reuses the
+saved render when their effective values and the layout are unchanged.
+External images still follow their 60-minute cache and last-good fallback.
+
+Normal render failures notify active administrators and assigned editors
+after retries are exhausted. A base or display render over 50 MiB is critical and
+notifies them immediately. Unresolved failures are repeated at the configured
+interval and recovery is sent to prior recipients who still have access.
+Queued failure emails are suppressed if the render has already recovered;
+recovery emails target recipients whose failure emails were delivered.
+Users can disable non-critical rendering emails in their profile; critical
+alerts remain enabled. The global `RENDER_FAILURE_EMAILS` setting controls
+non-critical emails. See [installation and operations](installation.md) for
+queue workers and retry settings.
 
 In the layout editor, Preview renders without element borders; Preview with
 border adds solid black 2-pixel element bounds. Circles, polygons, and stars

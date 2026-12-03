@@ -1,5 +1,6 @@
 <?php
 
+use App\Jobs\RenderBaseContent;
 use App\Models\Content;
 use App\Models\User;
 use App\Services\Epd2\ContentImages;
@@ -8,6 +9,7 @@ use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 use Livewire\Attributes\Locked;
 use Livewire\Attributes\Title;
 use Livewire\Component;
@@ -85,12 +87,35 @@ new #[Title('Content')] class extends Component
         return $this->redirect(route('contents.editor', $duplicated), navigate: true);
     }
 
+    public function renderBase(): void
+    {
+        DB::transaction(function (): void {
+            $content = Content::query()->lockForUpdate()->findOrFail($this->contentId);
+            Gate::authorize('update', $content);
+            $requestId = (string) Str::uuid();
+            $content->base_render_status = 'queued';
+            $content->base_render_request_id = $requestId;
+            $content->base_render_warnings = null;
+            $content->save();
+            dispatch(new RenderBaseContent($content->id, $requestId));
+        });
+        $this->refreshRenderStatus();
+    }
+
+    public function refreshRenderStatus(): void
+    {
+        $content = Content::query()->findOrFail($this->contentId);
+        Gate::authorize('view', $content);
+        $this->content = $content;
+    }
+
     public function delete(): mixed
     {
         $content = Content::query()->findOrFail($this->contentId);
         Gate::authorize('delete', $content);
         $content->delete();
         report_unless(Storage::disk('local')->deleteDirectory('content-images/'.$content->id), new \RuntimeException('Could not delete the content images.'));
+        report_unless(Storage::disk()->deleteDirectory('base-renders/'.$content->id), new \RuntimeException('Could not delete the base renderings.'));
 
         return $this->redirect(route('contents.index'), navigate: true);
     }
@@ -136,11 +161,12 @@ new #[Title('Content')] class extends Component
 };
 ?>
 
-<section>
+<section @if (in_array($this->content->base_render_status, ['queued', 'running'], true)) wire:poll.60s="refreshRenderStatus" @endif>
     <div class="flex flex-col gap-6">
         <div class="flex items-center justify-between gap-4">
             <div>
                 <flux:heading size="xl">{{ $this->content->name }}</flux:heading>
+                <p class="text-sm text-zinc-500">{{ __('Content ID') }}: {{ $this->content->content_id }}</p>
                 @if (!$this->content->active)
                     <flux:badge color="zinc">{{ __('Inactive') }}</flux:badge>
                 @endif
@@ -154,6 +180,10 @@ new #[Title('Content')] class extends Component
                         icon="cog-6-tooth">
                         {{ __('Settings') }}
                     </flux:button>
+                    <flux:button variant="outline" wire:click="renderBase" wire:loading.attr="disabled"
+                        wire:target="renderBase">
+                        {{ __('Render base') }}
+                    </flux:button>
                 </div>
             @endcan
         </div>
@@ -161,6 +191,20 @@ new #[Title('Content')] class extends Component
         @if ($this->content->description)
             <p class="text-zinc-600 dark:text-zinc-300">{{ $this->content->description }}</p>
         @endif
+        @if ($this->content->base_render_status === 'failed')
+            <p role="alert" class="text-sm text-red-600 dark:text-red-400">
+                {{ __('The base rendering failed. Any previous successful rendering was retained.') }}</p>
+        @elseif (in_array($this->content->base_render_status, ['queued', 'running'], true))
+            <p role="status" class="text-sm text-zinc-600 dark:text-zinc-300">
+                {{ __('Base rendering is queued or running.') }}</p>
+        @elseif ($this->content->base_render_status === 'completed')
+            <p role="status" class="text-sm text-zinc-600 dark:text-zinc-300">{{ __('Base rendering completed.') }}
+            </p>
+        @endif
+        @foreach ($this->content->base_render_warnings ?? [] as $warning)
+            <p wire:key="base-render-warning-{{ $loop->index }}" role="status"
+                class="text-sm text-amber-700 dark:text-amber-300">{{ $warning }}</p>
+        @endforeach
 
         <dl class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
             <div class="rounded-xl border border-zinc-200 p-4 dark:border-zinc-700">

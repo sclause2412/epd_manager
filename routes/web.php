@@ -2,17 +2,11 @@
 
 declare(strict_types=1);
 
-use App\Http\Controllers\Api\DisplayController;
 use App\Http\Controllers\ContentPreviewImageController;
 use App\Http\Controllers\ContentUploadedImageController;
 use Illuminate\Support\Facades\Route;
 
 Route::view('/', 'welcome')->name('home');
-
-Route::match(['GET', 'POST'], '/api/display/current', DisplayController::class)
-    ->name('api.display.current');
-Route::match(['GET', 'POST'], '/api/display/image', DisplayController::class)
-    ->name('api.display.image');
 
 Route::middleware(['auth', 'verified'])->group(function (): void {
     Route::livewire('/contents', 'pages::contents.index')->name('contents.index');

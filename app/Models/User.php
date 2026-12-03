@@ -10,6 +10,8 @@ use Illuminate\Database\Eloquent\Attributes\Fillable;
 use Illuminate\Database\Eloquent\Attributes\Hidden;
 use Illuminate\Database\Eloquent\Concerns\HasUlids;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Relations\BelongsToMany;
+use Illuminate\Database\Eloquent\Relations\Pivot;
 use Illuminate\Foundation\Auth\User as Authenticatable;
 use Illuminate\Notifications\Notifiable;
 use Illuminate\Support\Carbon;
@@ -36,6 +38,7 @@ use Laravel\Fortify\TwoFactorAuthenticatable;
  * @property bool $permission_edit
  * @property bool $permission_delete
  * @property bool $permission_setup
+ * @property bool $render_failure_emails
  */
 #[Fillable([
     'name',
@@ -47,12 +50,22 @@ use Laravel\Fortify\TwoFactorAuthenticatable;
     'permission_edit',
     'permission_delete',
     'permission_setup',
+    'render_failure_emails',
 ])]
 #[Hidden(['password', 'two_factor_secret', 'two_factor_recovery_codes', 'remember_token'])]
 final class User extends Authenticatable implements MustVerifyEmail, PasskeyUser
 {
     /** @use HasFactory<UserFactory> */
     use HasFactory, HasUlids, Notifiable, PasskeyAuthenticatable, TwoFactorAuthenticatable;
+
+    /** @var array<string, mixed> */
+    protected $attributes = ['render_failure_emails' => true];
+
+    /** @return BelongsToMany<Content, $this, Pivot, 'pivot'> */
+    public function contents(): BelongsToMany
+    {
+        return $this->belongsToMany(Content::class, 'content_user')->withTimestamps();
+    }
 
     /**
      * Get the user's initials
@@ -82,6 +95,7 @@ final class User extends Authenticatable implements MustVerifyEmail, PasskeyUser
             'permission_edit' => 'boolean',
             'permission_delete' => 'boolean',
             'permission_setup' => 'boolean',
+            'render_failure_emails' => 'boolean',
         ];
     }
 }

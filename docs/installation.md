@@ -60,6 +60,46 @@ Use `crontab -e` to edit the crontab. On Windows, create a Task Scheduler task
 that repeats every minute indefinitely, runs `php` with arguments
 `artisan schedule:run`, and uses the project directory as its start-in path.
 
+## Rendering queues
+
+Use a persistent queue connection such as `database`. The scheduler starts
+background workers every minute for the `high`, `normal`, and `low` queues.
+Each worker exits once its queue has no available jobs, or after 60 seconds
+between jobs. A running job is not interrupted by the 60-second worker
+lifetime and may run longer. Remaining or delayed jobs are picked up by a
+subsequent scheduler run, so jobs can wait until the next run. Manual base
+renders and their emails use `normal`; display retries use `high`, while
+repeated failure checks and expired display-variant cleanup use `low`.
+
+`QUEUE_SCHEDULE_WORKERS_HIGH`, `QUEUE_SCHEDULE_WORKERS_NORMAL`, and
+`QUEUE_SCHEDULE_WORKERS_LOW` independently configure worker counts and default
+to one each. Set a count to zero to disable the scheduled workers for that
+priority. The sum limits scheduled parallel jobs, not jobs run by separately
+started workers. Configure a shared cache supporting atomic locks when running
+multiple scheduler servers. Overlap locks prevent another run of the same
+worker while it is still processing jobs. After an abnormal termination, a
+stale lock expires after 24 hours or can be removed with
+`php artisan schedule:clear-cache` after checking that no scheduled tasks are
+still running. Wait for running workers to finish before reducing their
+configured counts; otherwise their completion may not release the lock.
+Job timeouts must remain well below the 24-hour lock lifetime.
+Worker output is appended
+to `storage/logs/scheduled-queue-workers.log`; failures are also logged through
+Laravel's configured log channel. Ensure the log is rotated.
+
+The CLI PHP installation must support PCNTL to enforce job timeouts.
+`RENDER_TRIES` defaults
+to 3, `RENDER_BACKOFF_SECONDS` to 60 (subsequent retry delay: 120 seconds),
+and `RENDER_TIMEOUT_SECONDS` to 80. The queue connection's `retry_after` must
+exceed the longest job timeout; the database connection defaults to 90
+seconds. Job-specific timeouts take precedence over the worker timeout.
+Refresh cached configuration after changing settings.
+
+`RENDER_FAILURE_EMAILS` controls non-critical rendering emails globally.
+`RENDER_CRITICAL_REMINDER_SECONDS` defaults to 14400 and
+`RENDER_REMINDER_SECONDS` to 86400. Configure an actual mail transport:
+the example `log` mailer does not deliver messages.
+
 ## Image limits
 
 `IMAGE_MAX_BYTES` defaults to 10 MiB and `IMAGE_MAX_PIXELS` to 40 million

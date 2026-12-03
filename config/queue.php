@@ -17,6 +17,12 @@ return [
 
     'default' => env('QUEUE_CONNECTION', 'database'),
 
+    'scheduled_workers' => [
+        'high' => (int) env('QUEUE_SCHEDULE_WORKERS_HIGH', 1),
+        'normal' => (int) env('QUEUE_SCHEDULE_WORKERS_NORMAL', 1),
+        'low' => (int) env('QUEUE_SCHEDULE_WORKERS_LOW', 1),
+    ],
+
     /*
     |--------------------------------------------------------------------------
     | Queue Connections

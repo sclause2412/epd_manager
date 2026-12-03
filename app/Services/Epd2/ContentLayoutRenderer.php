@@ -48,6 +48,7 @@ final class ContentLayoutRenderer
 
     /**
      * @param  array<int, mixed>  $elements
+     * @param  array<int, array{image: ?string, warning: ?string}>|null  $resolvedImages
      */
     public function render(
         array $elements,
@@ -58,6 +59,7 @@ final class ContentLayoutRenderer
         string $language = 'en',
         ?string $contentId = null,
         bool $showMissingImagePlaceholders = false,
+        ?array $resolvedImages = null,
     ): string {
         $this->imageWarnings = [];
         $this->missingImages = false;
@@ -67,14 +69,14 @@ final class ContentLayoutRenderer
         $canvas = $this->painter->canvas($width, $height, false);
 
         $renderedAt = now(config()->string('app.timezone'))->toImmutable();
-        foreach ($elements as $element) {
+        foreach ($elements as $index => $element) {
             throw_unless(is_array($element), RuntimeException::class, 'Content layout elements must contain objects.');
 
             if (($element['enabled'] ?? true) === false) {
                 continue;
             }
 
-            $this->renderElement($canvas, $element, $renderedAt, $language, $contentId, $width, $height, $showMissingImagePlaceholders);
+            $this->renderElement($canvas, $element, $renderedAt, $language, $contentId, $width, $height, $showMissingImagePlaceholders, $resolvedImages[$index] ?? null);
         }
 
         if ($showElementBounds) {
@@ -93,6 +95,38 @@ final class ContentLayoutRenderer
         throw_unless(str_starts_with($png, "\x89PNG\r\n\x1a\n"), RuntimeException::class, 'Could not read the encoded content preview image.');
 
         return $png;
+    }
+
+    /**
+     * @param  array<array-key, mixed>  $settings
+     * @return array{image: ?string, warning: ?string}
+     */
+    public function resolveImage(array $settings, ?string $contentId, int $contentWidth, int $contentHeight): array
+    {
+        $source = $settings['source_type'] ?? 'upload';
+        if ($source === 'url' && is_string($settings['url'] ?? null) && $settings['url'] !== '') {
+            return $this->externalImages->get($settings['url'], $contentWidth, $contentHeight);
+        }
+        if ($source === 'upload' && is_string($settings['asset'] ?? null) && $settings['asset'] !== '') {
+            try {
+                throw_unless(is_string($contentId), RuntimeException::class, 'The content image context is missing.');
+
+                return ['image' => $this->contentImages->read($contentId, $settings['asset']), 'warning' => null];
+            } catch (RuntimeException $exception) {
+                Log::warning('Content image could not be read.', ['reason' => $exception->getMessage()]);
+
+                return ['image' => null, 'warning' => $exception->getMessage()];
+            }
+        }
+        throw_unless(in_array($source, ['url', 'upload'], true), RuntimeException::class, 'Invalid image source.');
+
+        return ['image' => null, 'warning' => (string) __('No image source has been selected.')];
+    }
+
+    /** @param array<array-key, mixed> $settings */
+    public function dateTimeElementText(array $settings, CarbonImmutable $renderedAt, string $language): string
+    {
+        return $this->dateTimeText($settings, $renderedAt, $this->elementLanguage($settings, $language));
     }
 
     /**
@@ -369,8 +403,9 @@ final class ContentLayoutRenderer
 
     /**
      * @param  array<array-key, mixed>  $element
+     * @param  array{image: ?string, warning: ?string}|null  $resolvedImage
      */
-    private function renderElement(RasterImage $canvas, array $element, CarbonImmutable $renderedAt, string $language, ?string $contentId, int $contentWidth, int $contentHeight, bool $showMissingImagePlaceholders): void
+    private function renderElement(RasterImage $canvas, array $element, CarbonImmutable $renderedAt, string $language, ?string $contentId, int $contentWidth, int $contentHeight, bool $showMissingImagePlaceholders, ?array $resolvedImage): void
     {
         $elementWidth = $this->boundedInteger($element['width'] ?? 160, 1, 4000, 'element width');
         $elementHeight = $this->boundedInteger($element['height'] ?? 48, 1, 4000, 'element height');
@@ -384,7 +419,7 @@ final class ContentLayoutRenderer
         } elseif ($type === 'icon') {
             $this->drawIcon($layer, $settings, $style);
         } elseif ($type === 'image') {
-            $this->drawImage($layer, $settings, $style, $contentId, $contentWidth, $contentHeight, $showMissingImagePlaceholders);
+            $this->drawImage($layer, $settings, $style, $contentId, $contentWidth, $contentHeight, $showMissingImagePlaceholders, $resolvedImage);
         } elseif ($type === 'qr') {
             $this->drawQrCode($layer, $settings);
         } elseif ($type === 'barcode') {
@@ -407,29 +442,14 @@ final class ContentLayoutRenderer
     /**
      * @param  array<array-key, mixed>  $settings
      * @param  array<array-key, mixed>  $style
+     * @param  array{image: ?string, warning: ?string}|null  $resolvedImage
      */
-    private function drawImage(RasterImage $layer, array $settings, array $style, ?string $contentId, int $contentWidth, int $contentHeight, bool $showMissingImagePlaceholders): void
+    private function drawImage(RasterImage $layer, array $settings, array $style, ?string $contentId, int $contentWidth, int $contentHeight, bool $showMissingImagePlaceholders, ?array $resolvedImage): void
     {
-        $source = $settings['source_type'] ?? 'upload';
-        $bytes = null;
-        if ($source === 'url' && is_string($settings['url'] ?? null) && $settings['url'] !== '') {
-            $result = $this->externalImages->get($settings['url'], $contentWidth, $contentHeight);
-            $bytes = $result['image'];
-            if ($result['warning'] !== null) {
-                $this->imageWarnings[] = $result['warning'];
-            }
-        } elseif ($source === 'upload' && is_string($settings['asset'] ?? null) && $settings['asset'] !== '') {
-            try {
-                throw_unless(is_string($contentId), RuntimeException::class, 'The content image context is missing.');
-                $bytes = $this->contentImages->read($contentId, $settings['asset']);
-            } catch (RuntimeException $exception) {
-                Log::warning('Content image could not be read.', ['reason' => $exception->getMessage()]);
-                $this->imageWarnings[] = $exception->getMessage();
-            }
-        } elseif (in_array($source, ['url', 'upload'], true)) {
-            $this->imageWarnings[] = (string) __('No image source has been selected.');
-        } else {
-            throw new RuntimeException('Invalid image source.');
+        $result = $resolvedImage ?? $this->resolveImage($settings, $contentId, $contentWidth, $contentHeight);
+        $bytes = $result['image'];
+        if ($result['warning'] !== null) {
+            $this->imageWarnings[] = $result['warning'];
         }
         if ($bytes === null) {
             $this->missingImages = true;
@@ -720,7 +740,7 @@ final class ContentLayoutRenderer
     {
         return match ($type) {
             'text' => $this->stringValue($settings['text'] ?? '', 'text content'),
-            'datetime' => $this->dateTimeText($settings, $renderedAt, $this->elementLanguage($settings, $language)),
+            'datetime' => $this->dateTimeElementText($settings, $renderedAt, $language),
             'news' => $this->stringValue($settings['source'] ?? 'News', 'news source'),
             'weather' => $this->stringValue($settings['location'] ?? 'Weather', 'weather location'),
             'calendar' => $this->stringValue($settings['source'] ?? 'Calendar', 'calendar source'),

@@ -115,12 +115,12 @@ new #[Title('Final view')] class extends Component
         }
 
         abort_unless(in_array($this->contentRotation, [0, 90, 180, 270], true), 422, 'Content rotation is invalid.');
-        $this->canvasWidth = in_array($this->contentRotation, [90, 270], true) ? $this->baseHeight : $this->baseWidth;
-        $this->canvasHeight = in_array($this->contentRotation, [90, 270], true) ? $this->baseWidth : $this->baseHeight;
+        $this->canvasWidth = $this->baseWidth;
+        $this->canvasHeight = $this->baseHeight;
 
         $userId = Auth::id();
         abort_unless(is_string($userId), 403);
-        $png = $renderer->render($this->elements, $this->baseWidth, $this->baseHeight, $this->contentRotation, language: $content->language, contentId: $content->id);
+        $png = $renderer->render($this->elements, $this->baseWidth, $this->baseHeight, language: $content->language, contentId: $content->id);
         $this->missingImages = $renderer->hasMissingImages();
         $this->imageToken = $previewImages->put($content->id, $userId, $png);
     }

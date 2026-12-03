@@ -18,6 +18,8 @@ new #[Title('Profile settings')] class extends Component
 
     public string $email = '';
 
+    public bool $renderFailureEmails = true;
+
     /**
      * Mount the component.
      */
@@ -28,6 +30,7 @@ new #[Title('Profile settings')] class extends Component
         if ($user instanceof User) {
             $this->name = $user->name;
             $this->email = $user->email;
+            $this->renderFailureEmails = $user->render_failure_emails;
         }
     }
 
@@ -51,6 +54,7 @@ new #[Title('Profile settings')] class extends Component
         $user->fill([
             'name' => $this->name,
             'email' => $this->email,
+            'render_failure_emails' => $this->renderFailureEmails,
         ]);
 
         if ($user->isDirty('email')) {
@@ -132,6 +136,10 @@ new #[Title('Profile settings')] class extends Component
                     </div>
                 @endif
             </div>
+
+            <flux:checkbox wire:model="renderFailureEmails"
+                :label="__('Email me about non-critical rendering failures')"
+                :description="__('Critical rendering failures are always emailed.')" />
 
             <div class="flex items-center gap-4">
                 <div class="flex items-center justify-end">

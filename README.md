@@ -4,22 +4,36 @@
 > Development takes place on the `development` branch. Contributions are
 > welcome via pull requests based on that branch.
 
-EPD Manager is a CMS for creating and managing content for e-paper displays.
-It is based on the requirements of
+EPD Manager is an independent CMS and backend for displays using
 [Auto E-Paper Display](https://github.com/sclause2412/auto_epaper_display).
+Its display integration must follow the original project's
+[HTTP interface](https://github.com/sclause2412/auto_epaper_display/blob/main/docs/EPD2-HTTP-INTERFACE.md)
+and [EPD2 format specifications](https://github.com/sclause2412/auto_epaper_display/blob/main/docs/EPD2-SPECIFICATION.md);
+see also its [requirements for independent backends](https://github.com/sclause2412/auto_epaper_display/blob/main/docs/BACKEND.md).
+The original backend is only a display-testing example, not the basis for
+EPD Manager's implementation. API-key management and internal caching and
+hashing are governed by this project's own requirements.
 
 ## Current features
 
 - Create, duplicate, and manage content and layouts.
 - Edit and preview text, date/time, shapes, images, icons, QR codes, and
   barcodes.
+- Queue manual base renders with effective-data caching and render-failure
+  email notifications.
+- Assign each content a permanent numeric content ID, visible in the content
+  detail and setup overview.
+- Serve managed content through EPD2 with on-demand, shared display variants.
 - Passwordless sign-in with passkeys.
 - TOTP-based session elevation for Admin and Setup users for future sensitive actions.
-- Use an EPD2 API for example images and a setup overview for assigned content.
+- View assigned content in the setup overview.
 
 The project is under development. Weather, calendar, and news elements are
-currently placeholders. The display API currently serves example images, not
-layouts created in the CMS.
+currently placeholders. QR codes and barcodes are temporarily omitted from
+display output, and automatic scheduled content rendering is not yet available.
+Overview previews currently show the code-free base render; the target
+specification requires separately composited QR/barcodes, which is not yet
+implemented. See the [rendering pipeline diagrams](docs/display-rendering-pipeline.md).
 
 ## Installation
 
@@ -51,6 +65,8 @@ Point the web server to `public/` and ensure `storage/` and `bootstrap/cache/`
 are writable. The first registered user becomes an administrator: register and
 verify that account before allowing untrusted users access. Do not seed a
 production database; the current seeder creates predictable example accounts.
+Configure the scheduler cron entry described in the installation guide to
+process queued jobs without a persistent queue worker.
 
 See [installation and operations](docs/installation.md) for deployment,
 scheduler, configuration details, and SQLite setup. The example configuration
@@ -58,12 +74,11 @@ uses SQLite unless you change it.
 
 ## Display API
 
-Displays authenticate with an API key and request metadata from
-`/api/display/current`, then retrieve the matching binary image from
-`/api/display/image`. EPD2 uses compact one-bit color planes suitable for
-streaming on memory-constrained controllers. The current example uses content
-IDs `0` and `1`; API keys must already exist in the database, and key
-management is not yet available in the UI.
+Displays authenticate with an API key through stateless API routes, request
+metadata from `/api/display/current`, and fetch the corresponding EPD2 body from
+`/api/display/image`. **For testing only**, the API currently accepts a fixed,
+publicly known key and does not check content assignments. Restore proper
+authentication and authorization before any final deployment.
 
 See the [display API documentation](docs/display-api.md) for parameters,
 format, and current limitations.

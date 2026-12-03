@@ -12,11 +12,14 @@ use App\Services\Epd2\ContentLayoutRenderer;
 use App\Services\Epd2\ExternalImages;
 use App\Services\Epd2\PreviewImageStore;
 use App\Services\Epd2\RasterPainter;
+use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Date;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Intervention\Image\Colors\Profile;
@@ -26,6 +29,59 @@ use Intervention\Image\ImageManager;
 use Intervention\Image\Interfaces\ImageManagerInterface;
 use Livewire\Livewire;
 use Symfony\Component\HttpKernel\Exception\HttpException;
+
+test('existing contents receive distinct content identifiers during migration', function (): void {
+    $previousConnection = DB::getDefaultConnection();
+    config(['database.connections.identifier_migration_test' => [
+        'driver' => 'sqlite',
+        'database' => ':memory:',
+        'foreign_key_constraints' => true,
+    ]]);
+    DB::setDefaultConnection('identifier_migration_test');
+
+    try {
+        Schema::create('contents', function (Blueprint $table): void {
+            $table->ulid('id')->primary();
+        });
+        DB::table('contents')->insert([
+            ['id' => '01ARZ3NDEKTSV4RRFFQ69G5FAV'],
+            ['id' => '01ARZ3NDEKTSV4RRFFQ69G5FAW'],
+        ]);
+
+        $migration = require database_path('migrations/2026_12_03_214412_add_content_identifiers_to_contents.php');
+        $migration->up();
+
+        expect(DB::table('contents')->orderBy('id')->pluck('content_id')->all())->toBe([1, 2]);
+        expect(DB::table('content_identifiers')->count())->toBe(2);
+    } finally {
+        DB::setDefaultConnection($previousConnection);
+        DB::disconnect('identifier_migration_test');
+    }
+});
+
+test('content identifiers stay reserved after content is deleted', function (): void {
+    $first = Content::factory()->create();
+    $firstId = $first->content_id;
+    $first->delete();
+
+    $second = Content::factory()->create();
+
+    expect($firstId)->toBeInt()->toBeGreaterThan(0)
+        ->and($second->content_id)->toBeGreaterThan($firstId);
+    $this->assertDatabaseHas('content_identifiers', ['id' => $firstId]);
+});
+
+test('assigned setup users see the content identifier', function (): void {
+    $user = User::factory()->create(['permission_setup' => true]);
+    $content = Content::factory()->create();
+    $content->users()->attach($user);
+
+    Livewire::actingAs($user)
+        ->test('pages::contents.setup')
+        ->assertOk()
+        ->assertSee(__('Content ID'))
+        ->assertSee((string) $content->content_id);
+});
 
 test('create-only user can create content but sees no existing content access', function (): void {
     $user = User::factory()->create([
@@ -150,6 +206,27 @@ test('display validation checks a compatible display without changing content se
 
     expect($content->refresh()->name)->not->toBe('Unsaved name')
         ->and($content->allowed_width_min)->toBe(800);
+});
+
+test('display validation compares physical dimensions in the rotated content orientation', function (): void {
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create([
+        'base_width' => 480, 'base_height' => 800,
+        'allowed_width_min' => 480, 'allowed_width_max' => 480,
+        'allowed_height_min' => 800, 'allowed_height_max' => 800,
+        'rotation' => 90,
+    ]);
+    $content->users()->attach($user);
+
+    Livewire::actingAs($user)->test('pages::contents.settings', ['content' => $content])
+        ->assertSet('displayCheckWidth', 800)
+        ->assertSet('displayCheckHeight', 480)
+        ->call('checkDisplayCompatibility')
+        ->assertHasNoErrors()
+        ->assertSet('displayCheckResult.compatible', true)
+        ->set('rotation', 0)
+        ->call('checkDisplayCompatibility')
+        ->assertSet('displayCheckResult.compatible', false);
 });
 
 test('display validation reports an incompatible display with its aspect ratio deviation', function (): void {
@@ -2261,8 +2338,8 @@ test('content editor preserves its draft when returning from the final view', fu
         ->assertSet('newContentName', 'Draft copy name')
         ->assertSee('<img', false)
         ->assertSee(__('Unsaved changes'))
-        ->assertSee('width="480"', false)
-        ->assertSee('height="800"', false)
+        ->assertSee('width="800"', false)
+        ->assertSee('height="480"', false)
         ->assertDontSee('border-dashed')
         ->call('backToEditor')
         ->assertRedirect(route('contents.editor', $content));

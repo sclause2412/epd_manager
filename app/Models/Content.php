@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Models;
 
+use App\Services\Epd2\DisplayVariantCache;
 use Carbon\CarbonInterface;
 use Database\Factories\ContentFactory;
 use Illuminate\Database\Eloquent\Attributes\Fillable;
@@ -12,11 +13,21 @@ use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\Pivot;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
+use RuntimeException;
 
 /**
  * @property array<string, mixed>|null $layout
  * @property array<string, mixed>|null $data_source
  * @property CarbonInterface|null $last_changed_at
+ * @property string|null $base_render_path
+ * @property string|null $base_render_hash
+ * @property string|null $base_render_input_hash
+ * @property CarbonInterface|null $base_rendered_at
+ * @property string|null $base_render_status
+ * @property string|null $base_render_request_id
+ * @property list<string>|null $base_render_warnings
  */
 #[Fillable([
     'name',
@@ -67,10 +78,35 @@ final class Content extends Model
         return $this->belongsToMany(DisplayApiKey::class, 'content_display_api_key');
     }
 
+    protected static function booted(): void
+    {
+        self::creating(function (Content $content): void {
+            $contentId = DB::table('content_identifiers')->insertGetId(['created_at' => now()]);
+            throw_if($contentId < 1, RuntimeException::class, 'A valid content identifier could not be allocated.');
+            $content->content_id = $contentId;
+        });
+        self::updated(function (Content $content): void {
+            if ($content->wasChanged('active') && ! $content->active) {
+                DB::transaction(function () use ($content): void {
+                    $locked = self::query()->lockForUpdate()->find($content->id);
+                    if ($locked !== null) {
+                        DisplayVariantCache::invalidate($content->id);
+                    }
+                });
+            }
+        });
+        self::deleted(function (Content $content): void {
+            DB::afterCommit(function () use ($content): void {
+                report_unless(Storage::disk()->deleteDirectory('display-variants/'.$content->id), new RuntimeException('The content display variants could not be removed.'));
+            });
+        });
+    }
+
     protected function casts(): array
     {
         return [
             'active' => 'boolean',
+            'content_id' => 'integer',
             'base_width' => 'integer',
             'base_height' => 'integer',
             'allowed_width_min' => 'integer',
@@ -83,6 +119,8 @@ final class Content extends Model
             'data_source' => 'array',
             'layout' => 'array',
             'last_changed_at' => 'datetime',
+            'base_rendered_at' => 'datetime',
+            'base_render_warnings' => 'array',
         ];
     }
 }

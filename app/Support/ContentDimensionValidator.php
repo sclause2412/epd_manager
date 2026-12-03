@@ -63,8 +63,10 @@ final class ContentDimensionValidator
         float $aspectTolerance,
         int $displayWidth,
         int $displayHeight,
+        int $rotation = 0,
     ): bool {
         self::validateBaseDimensions($baseWidth, $baseHeight);
+        [$displayWidth, $displayHeight] = self::contentOrientedDisplayDimensions($displayWidth, $displayHeight, $rotation);
 
         if ($displayWidth < $allowedWidthMinimum || $displayWidth > $allowedWidthMaximum
             || $displayHeight < $allowedHeightMinimum || $displayHeight > $allowedHeightMaximum
@@ -95,6 +97,7 @@ final class ContentDimensionValidator
         float $aspectTolerance,
         int $displayWidth,
         int $displayHeight,
+        int $rotation = 0,
     ): array {
         self::validateBaseDimensions($baseWidth, $baseHeight);
         self::validateBaseDimensions($displayWidth, $displayHeight);
@@ -112,7 +115,8 @@ final class ContentDimensionValidator
             : self::ratioValue($normalizedAspect);
         throw_if(! is_finite($referenceRatio) || $referenceRatio <= 0, InvalidArgumentException::class, 'Aspect ratio must be a positive number.');
 
-        $displayAspectRatio = self::normalizeAspectRatio($displayWidth.':'.$displayHeight);
+        [$orientedWidth, $orientedHeight] = self::contentOrientedDisplayDimensions($displayWidth, $displayHeight, $rotation);
+        $displayAspectRatio = self::normalizeAspectRatio($orientedWidth.':'.$orientedHeight);
 
         throw_if($displayAspectRatio === null, InvalidArgumentException::class, 'Display dimensions must be positive.');
 
@@ -128,11 +132,21 @@ final class ContentDimensionValidator
                 $aspectTolerance,
                 $displayWidth,
                 $displayHeight,
+                $rotation,
             ),
             'aspectRatio' => $displayAspectRatio,
-            'deviation' => abs($referenceRatio - $displayWidth / $displayHeight) / $referenceRatio * 100,
+            'deviation' => abs($referenceRatio - $orientedWidth / $orientedHeight) / $referenceRatio * 100,
             'reference' => $normalizedAspect === null ? 'base' : 'configured',
         ];
+    }
+
+    /** @return array{int, int} */
+    public static function contentOrientedDisplayDimensions(int $width, int $height, int $rotation): array
+    {
+        self::validateBaseDimensions($width, $height);
+        throw_unless(in_array($rotation, [0, 90, 180, 270], true), InvalidArgumentException::class, 'Invalid content rotation.');
+
+        return in_array($rotation, [90, 270], true) ? [$height, $width] : [$width, $height];
     }
 
     /**
