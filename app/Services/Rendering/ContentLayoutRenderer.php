@@ -70,13 +70,14 @@ final class ContentLayoutRenderer
         ?string $contentId = null,
         bool $showMissingImagePlaceholders = false,
         ?array $resolvedImages = null,
+        bool $transparent = false,
     ): string {
         $this->imageWarnings = [];
         $this->missingImages = false;
         ContentDimensionValidator::validateBaseDimensions($width, $height);
         throw_unless(in_array($rotation, [0, 90, 180, 270], true), RuntimeException::class, 'Invalid content rotation.');
 
-        $canvas = $this->painter->canvas($width, $height, false);
+        $canvas = $this->painter->canvas($width, $height, $transparent);
 
         $renderedAt = now(config()->string('app.timezone'))->toImmutable();
         foreach ($elements as $index => $element) {
@@ -105,6 +106,66 @@ final class ContentLayoutRenderer
         throw_unless(str_starts_with($png, "\x89PNG\r\n\x1a\n"), RuntimeException::class, 'Could not read the encoded content preview image.');
 
         return $png;
+    }
+
+    /** @param array<array-key, mixed> $element */
+    public function displayBarcode(array $element, int $baseWidth, int $baseHeight, int $width, int $height, string $background = '#FFFFFF'): RasterImage
+    {
+        $factor = min($width / $baseWidth, $height / $baseHeight);
+        $elementWidth = max(1, (int) round($this->boundedInteger($element['width'] ?? 160, 1, 4000, 'element width') * $factor));
+        $elementHeight = max(1, (int) round($this->boundedInteger($element['height'] ?? 48, 1, 4000, 'element height') * $factor));
+        throw_if($elementWidth * $elementHeight > 4000 * 4000, RuntimeException::class, 'The scaled barcode element exceeds the raster size limit.');
+        $layer = $this->painter->canvas($elementWidth, $elementHeight, true);
+        $this->drawBarcode(
+            $layer,
+            is_array($element['settings'] ?? null) ? $element['settings'] : [],
+            is_array($element['style'] ?? null) ? $element['style'] : [],
+            $background,
+        );
+        $canvas = $this->painter->canvas($width, $height, true);
+        $this->compositeElement(
+            $canvas,
+            $layer,
+            $elementWidth,
+            $elementHeight,
+            $this->boundedNumber($element['x'] ?? 0, -4000, 4000, 'element x position') * $factor + intdiv($width - (int) round($baseWidth * $factor), 2),
+            $this->boundedNumber($element['y'] ?? 0, -4000, 4000, 'element y position') * $factor + intdiv($height - (int) round($baseHeight * $factor), 2),
+            is_string($element['anchor'] ?? null) ? $element['anchor'] : 'top-left',
+            $this->boundedNumber($element['rotation'] ?? 0, -3600, 3600, 'element rotation'),
+            sharp: true,
+        );
+
+        return $canvas;
+    }
+
+    /** @param array<array-key, mixed> $element */
+    public function displayQr(array $element, int $baseWidth, int $baseHeight, int $width, int $height, string $foreground, string $background): RasterImage
+    {
+        $factor = min($width / $baseWidth, $height / $baseHeight);
+        $elementWidth = max(1, (int) round($this->boundedInteger($element['width'] ?? 160, 1, 4000, 'element width') * $factor));
+        $elementHeight = max(1, (int) round($this->boundedInteger($element['height'] ?? 48, 1, 4000, 'element height') * $factor));
+        throw_if($elementWidth * $elementHeight > 4000 * 4000, RuntimeException::class, 'The scaled QR code element exceeds the raster size limit.');
+        $layer = $this->painter->canvas($elementWidth, $elementHeight, true);
+        $this->drawQrCode(
+            $layer,
+            is_array($element['settings'] ?? null) ? $element['settings'] : [],
+            $foreground,
+            $background,
+        );
+        $canvas = $this->painter->canvas($width, $height, true);
+        $this->compositeElement(
+            $canvas,
+            $layer,
+            $elementWidth,
+            $elementHeight,
+            $this->boundedNumber($element['x'] ?? 0, -4000, 4000, 'element x position') * $factor + intdiv($width - (int) round($baseWidth * $factor), 2),
+            $this->boundedNumber($element['y'] ?? 0, -4000, 4000, 'element y position') * $factor + intdiv($height - (int) round($baseHeight * $factor), 2),
+            is_string($element['anchor'] ?? null) ? $element['anchor'] : 'top-left',
+            $this->boundedNumber($element['rotation'] ?? 0, -3600, 3600, 'element rotation'),
+            sharp: true,
+        );
+
+        return $canvas;
     }
 
     /**
@@ -219,7 +280,7 @@ final class ContentLayoutRenderer
     /**
      * @param  array<array-key, mixed>  $settings
      */
-    private function drawQrCode(RasterImage $layer, array $settings): void
+    private function drawQrCode(RasterImage $layer, array $settings, ?string $displayForeground = null, ?string $displayBackground = null): void
     {
         $value = QrCodePayload::make($settings);
         if ($value === '') {
@@ -237,8 +298,8 @@ final class ContentLayoutRenderer
         $inverted = array_key_exists('inverted', $settings) ? $settings['inverted'] : false;
         throw_unless(in_array($inverted, [true, false, 1, 0, '1', '0'], true), RuntimeException::class, 'Invalid QR code inversion.');
         $inverted = in_array($inverted, [true, 1, '1'], true);
-        $background = $inverted ? $color : '#FFFFFF';
-        $foreground = $inverted ? '#FFFFFF' : $color;
+        $background = $displayBackground ?? ($inverted ? $color : '#FFFFFF');
+        $foreground = $displayForeground ?? ($inverted ? '#FFFFFF' : $color);
         $left = intdiv($layer->width() - $size, 2);
         $top = intdiv($layer->height() - $size, 2);
         $this->painter->shape($layer, 'rectangle', $background, $background, 0, []);
@@ -278,7 +339,7 @@ final class ContentLayoutRenderer
      * @param  array<array-key, mixed>  $settings
      * @param  array<array-key, mixed>  $style
      */
-    private function drawBarcode(RasterImage $layer, array $settings, array $style): void
+    private function drawBarcode(RasterImage $layer, array $settings, array $style, string $background = '#FFFFFF'): void
     {
         $value = $this->stringValue($settings['value'] ?? '', 'barcode value');
         $format = $this->stringValue($settings['format'] ?? 'code128', 'barcode format');
@@ -298,16 +359,13 @@ final class ContentLayoutRenderer
         $guardRanges = BarcodePattern::guardRanges($value, $format);
         $quietZone = $format === 'code128' ? 10 : (strlen($humanReadableValue) === 8 ? 7 : 11);
         $color = LogicalColors::toHex($this->stringValue($style['color'] ?? '#000000', 'barcode color'));
-        $fontPath = ManagedFontCatalog::path('lato', false, false);
-        $fontSize = max(1, min(24, intdiv($layer->height(), 5)));
-        $textBounds = $this->textBounds('0', $fontPath, $fontSize);
-        $textHeight = max(1, $textBounds['bottom'] - $textBounds['top']);
-        $textGap = $showText && $layer->height() > 3 ? 2 : 0;
-        $textBand = $showText && $layer->height() > ($textGap + 1)
-            ? min($layer->height() - $textGap - 1, $textHeight + 2)
-            : 0;
+        $glyphHeight = $this->painter->bitmapText('0', $color, 1, transparent: true)->height();
+        $textScale = $moduleWidth;
+        $textHeight = $glyphHeight * $textScale;
+        $textGap = $showText ? 2 : 0;
+        $textBand = $showText ? $textHeight + 2 : 0;
         $textOffset = (int) round(($textBand - $textHeight) / 2);
-        $dataBarHeight = max(1, $layer->height() - $textBand - $textGap);
+        $dataBarHeight = max(0, $layer->height() - $textBand - $textGap);
         $guardBarHeight = $dataBarHeight;
         if ($guardRanges !== []) {
             $guardBarHeight = $layer->height();
@@ -319,7 +377,7 @@ final class ContentLayoutRenderer
             }
         }
 
-        $this->painter->shape($layer, 'rectangle', '#FFFFFF', '#FFFFFF', 0, []);
+        $this->painter->shape($layer, 'rectangle', $background, $background, 0, []);
         $moduleCount = strlen($modules);
         $barcodeWidth = $moduleCount * $moduleWidth;
         $left = intdiv($layer->width() - $barcodeWidth, 2);
@@ -341,6 +399,11 @@ final class ContentLayoutRenderer
                 }
             }
             $runHeight = $isGuard ? $guardBarHeight : $dataBarHeight;
+            if ($runHeight === 0) {
+                $runStart = null;
+
+                continue;
+            }
             $this->painter->line(
                 $layer,
                 $left + ($runStart * $moduleWidth),
@@ -357,9 +420,9 @@ final class ContentLayoutRenderer
             return;
         }
 
-        $baseline = $dataBarHeight + $textGap + $textOffset - $textBounds['top'];
+        $textTop = $dataBarHeight + $textGap + $textOffset;
         if ($format === 'code128') {
-            $this->drawCenteredBarcodeText($layer, $humanReadableValue, $left + ($barcodeWidth / 2), $baseline, $fontPath, $fontSize, $color);
+            $this->drawCenteredBarcodeText($layer, $humanReadableValue, $left + ($barcodeWidth / 2), $textTop, $textScale, $color);
 
             return;
         }
@@ -368,11 +431,11 @@ final class ContentLayoutRenderer
         if (strlen($humanReadableValue) === 8) {
             foreach (str_split(substr($humanReadableValue, 0, 4)) as $index => $digit) {
                 $center = $codeStart + ((6.5 + (7 * $index)) * $moduleWidth);
-                $this->drawCenteredBarcodeText($layer, $digit, $center, $baseline, $fontPath, $fontSize, $color);
+                $this->drawCenteredBarcodeText($layer, $digit, $center, $textTop, $textScale, $color);
             }
             foreach (str_split(substr($humanReadableValue, 4, 4)) as $index => $digit) {
                 $center = $codeStart + ((39.5 + (7 * $index)) * $moduleWidth);
-                $this->drawCenteredBarcodeText($layer, $digit, $center, $baseline, $fontPath, $fontSize, $color);
+                $this->drawCenteredBarcodeText($layer, $digit, $center, $textTop, $textScale, $color);
             }
 
             return;
@@ -382,18 +445,17 @@ final class ContentLayoutRenderer
             $layer,
             $humanReadableValue[0],
             $codeStart - (3.5 * $moduleWidth),
-            $baseline,
-            $fontPath,
-            $fontSize,
+            $textTop,
+            $textScale,
             $color,
         );
         foreach (str_split(substr($humanReadableValue, 1, 6)) as $index => $digit) {
             $center = $codeStart + ((6.5 + (7 * $index)) * $moduleWidth);
-            $this->drawCenteredBarcodeText($layer, $digit, $center, $baseline, $fontPath, $fontSize, $color);
+            $this->drawCenteredBarcodeText($layer, $digit, $center, $textTop, $textScale, $color);
         }
         foreach (str_split(substr($humanReadableValue, 7, 6)) as $index => $digit) {
             $center = $codeStart + ((53.5 + (7 * $index)) * $moduleWidth);
-            $this->drawCenteredBarcodeText($layer, $digit, $center, $baseline, $fontPath, $fontSize, $color);
+            $this->drawCenteredBarcodeText($layer, $digit, $center, $textTop, $textScale, $color);
         }
     }
 
@@ -401,14 +463,58 @@ final class ContentLayoutRenderer
         RasterImage $layer,
         string $text,
         float $centerX,
-        int $baseline,
-        string $fontPath,
-        int $fontSize,
+        int $top,
+        int $scale,
         string $color,
     ): void {
-        $bounds = $this->textBounds($text, $fontPath, $fontSize);
-        $textWidth = $bounds['right'] - $bounds['left'];
-        $this->drawTextLine($layer, $text, $centerX - ($textWidth / 2), $baseline, $fontPath, $fontSize, 0, $color, false);
+        if ($scale > 1) {
+            $this->drawMonospaceBarcodeText($layer, $text, $centerX, $top, $scale, $color);
+
+            return;
+        }
+
+        $bitmap = $this->painter->bitmapText($text, $color, 1, transparent: true);
+        $layer->insert($bitmap, (int) round($centerX - ($bitmap->width() / 2)), $top);
+    }
+
+    private function drawMonospaceBarcodeText(
+        RasterImage $layer,
+        string $text,
+        float $centerX,
+        int $top,
+        int $scale,
+        string $color,
+    ): void {
+        $fontPath = ManagedFontCatalog::path('cousine', false, false);
+        $fontSize = 10 * $scale;
+        do {
+            $digitBounds = $this->painter->textBounds('0123456789', $fontPath, $fontSize);
+            $bounds = $this->painter->textBounds($text, $fontPath, $fontSize);
+            if (8 * $scale >= $digitBounds['bottom'] - $digitBounds['top']
+                && 8 * $scale >= $bounds['bottom'] - $bounds['top']
+                && 50 * $scale >= $digitBounds['right'] - $digitBounds['left']) {
+                break;
+            }
+            $fontSize--;
+        } while ($fontSize > 1);
+
+        $bounds = $this->painter->textBounds($text, $fontPath, $fontSize);
+        // FreeType can paint edge pixels just outside the reported text bounds.
+        $mask = $this->painter->canvas(max(1, $bounds['right'] - $bounds['left']) + 2, (8 * $scale) + 2, false);
+        $this->painter->text($mask, $text, 1 - $bounds['left'], 1 - $bounds['top'], $fontPath, $fontSize, '#000000');
+        $left = (int) round($centerX - ($mask->width() / 2));
+        // Threshold a neutral coverage mask, never the configured foreground color.
+        for ($y = 0; $y < $mask->height(); $y++) {
+            $runStart = null;
+            for ($x = 0; $x <= $mask->width(); $x++) {
+                if ($x < $mask->width() && ($mask->rgb($x, $y) & 0xFF) < 128) {
+                    $runStart ??= $x;
+                } elseif ($runStart !== null) {
+                    $this->painter->line($layer, $left + $runStart, $top + $y - 1, $left + $x - 1, $top + $y - 1, $color);
+                    $runStart = null;
+                }
+            }
+        }
     }
 
     /**
@@ -446,6 +552,7 @@ final class ContentLayoutRenderer
             $this->boundedNumber($element['y'] ?? 0, -4000, 4000, 'element y position'),
             is_string($element['anchor'] ?? null) ? $element['anchor'] : 'top-left',
             $this->boundedNumber($element['rotation'] ?? 0, -3600, 3600, 'element rotation'),
+            sharp: $type === 'barcode',
         );
     }
 
@@ -860,6 +967,7 @@ final class ContentLayoutRenderer
         float $y,
         string $anchor,
         float $rotation,
+        bool $sharp = false,
     ): void {
         [$anchorX, $anchorY] = self::ANCHORS[$anchor] ?? self::ANCHORS['top-left'];
         $normalizedRotation = fmod($rotation, 360);
@@ -867,7 +975,11 @@ final class ContentLayoutRenderer
             $left = $x - ($width * $anchorX);
             $top = $y - ($height * $anchorY);
         } else {
-            $layer->rotate($normalizedRotation, '#00000000');
+            if ($sharp) {
+                $layer->rotateNearest($normalizedRotation, '#00000000');
+            } else {
+                $layer->rotate($normalizedRotation, '#00000000');
+            }
             $radians = deg2rad($normalizedRotation);
             $relativeX = ($width * $anchorX) - ($width / 2);
             $relativeY = ($height * $anchorY) - ($height / 2);

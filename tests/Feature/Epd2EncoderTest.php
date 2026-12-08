@@ -24,6 +24,8 @@ function epd2RasterImage(int $width, int $height): RasterImage
 
         public function rotate(float $angle, string $background): void {}
 
+        public function rotateNearest(float $angle, string $background): void {}
+
         public function insert(RasterImage $image, int $x, int $y): void {}
 
         public function rgb(int $x, int $y): int

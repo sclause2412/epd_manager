@@ -6,12 +6,12 @@ namespace App\Services\Rendering;
 
 use App\Exceptions\BaseRenderSizeExceeded;
 use App\Models\Content;
-use App\Services\Display\DisplayVariantCache;
 use App\Services\Elements\BarcodePattern;
 use App\Services\Elements\QrCodePayload;
 use App\Services\Rendering\Raster\RasterImage;
 use App\Services\Rendering\Raster\RasterPainter;
 use App\Support\LogicalColors;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
@@ -19,9 +19,12 @@ use Illuminate\Support\Str;
 use RuntimeException;
 use Throwable;
 
+/** @phpstan-import-type DisplayLayer from DisplayBarcodeComposer */
 final class BaseContentRenderer
 {
     private const MAX_BYTES = 50 * 1024 * 1024;
+
+    private const CODE_COMPOSITION_VERSION = 'qr-code-composition-v1';
 
     /** @var list<string> */
     private array $warnings = [];
@@ -39,10 +42,20 @@ final class BaseContentRenderer
 
     public function render(Content $content): Content
     {
+        return $this->generateSnapshot($content, requireCurrent: true)->content;
+    }
+
+    public function displaySnapshot(Content $content): BaseRenderSnapshot
+    {
+        return $this->generateSnapshot($content, requireCurrent: false);
+    }
+
+    private function generateSnapshot(Content $content, bool $requireCurrent): BaseRenderSnapshot
+    {
         $this->warnings = [];
 
-        return DB::transaction(function () use ($content): Content {
-            $content = Content::query()->lockForUpdate()->findOrFail($content->id);
+        $result = Cache::lock('base-render:'.$content->id, 3600)->block(30, function () use ($content, $requireCurrent): BaseRenderSnapshot {
+            $content = Content::query()->findOrFail($content->id);
             $elements = $content->layout['elements'] ?? [];
             throw_unless(is_array($elements), RuntimeException::class, 'The saved layout is invalid.');
 
@@ -50,6 +63,7 @@ final class BaseContentRenderer
             $codes = [];
             $resolvedImages = [];
             $imageIdentities = [];
+            $displayOrder = [];
             $renderedAt = now(config()->string('app.timezone'))->toImmutable();
             foreach ($elements as $index => $element) {
                 throw_unless(is_array($element), RuntimeException::class, 'The saved layout is invalid.');
@@ -63,6 +77,7 @@ final class BaseContentRenderer
                     $code = $this->codeIdentity($element, $index);
                     if ($code !== null) {
                         $codes[] = $code;
+                        $displayOrder[] = $element;
                     }
 
                     continue;
@@ -80,10 +95,12 @@ final class BaseContentRenderer
                         $this->warnings[] = $image['warning'];
                     }
                 }
+                $displayOrder[] = count($normalElements);
                 $normalElements[] = $element;
             }
 
             $inputHash = hash('sha256', json_encode([
+                'code_composition' => self::CODE_COMPOSITION_VERSION,
                 'width' => $content->base_width,
                 'height' => $content->base_height,
                 'rotation' => $content->rotation,
@@ -96,8 +113,13 @@ final class BaseContentRenderer
             if ($inputHash === $content->base_render_input_hash
                 && is_string($content->base_render_hash) && is_string($content->base_render_path)
                 && $disk->exists($content->base_render_path)
+                && $disk->exists($content->base_render_path.'.layers.json')
             ) {
-                return $content;
+                $png = $disk->get($content->base_render_path);
+                $layersJson = $disk->get($content->base_render_path.'.layers.json');
+                throw_unless(is_string($png) && is_string($layersJson), RuntimeException::class, 'The saved base render snapshot could not be read.');
+
+                return new BaseRenderSnapshot($content, $png, DisplayBarcodeComposer::decodeLayers($layersJson), $content->base_render_hash);
             }
 
             $png = $this->renderer->render(
@@ -109,42 +131,110 @@ final class BaseContentRenderer
                 resolvedImages: $resolvedImages,
             );
             $this->warnings = $this->renderer->imageWarnings();
-            $size = strlen($png);
+            $layers = $this->displayLayers($displayOrder, $normalElements, $resolvedImages, $content);
+            $layersJson = json_encode($layers, JSON_THROW_ON_ERROR);
+            $size = max(strlen($png), strlen($layersJson));
             if ($size > self::MAX_BYTES) {
                 Log::error('Base rendering exceeds the size limit.', ['content_id' => $content->id, 'stage' => 'base', 'bytes' => $size]);
                 throw new BaseRenderSizeExceeded('The base rendering exceeds the 50 MB limit.');
             }
             $image = $this->painter->readBinary($png);
-            $hash = $this->contentHash($image, $codes, $content->rotation);
-            if ($hash === $content->base_render_hash && is_string($content->base_render_path) && $disk->exists($content->base_render_path)) {
-                $content->base_render_input_hash = $inputHash;
-                $content->save();
-
-                return $content;
-            }
+            $hash = $this->contentHash($image, $codes, $content->rotation, $layers);
 
             $path = 'base-renders/'.$content->id.'/'.Str::uuid().'.png';
-            throw_unless($disk->put($path, $png), RuntimeException::class, 'The base rendering could not be stored.');
-            $previousPath = $content->base_render_path;
             try {
-                DisplayVariantCache::invalidate($content->id);
-                $content->base_render_path = $path;
-                $content->base_render_hash = $hash;
-                $content->base_render_input_hash = $inputHash;
-                $content->base_rendered_at = now();
-                $content->save();
+                throw_unless($disk->put($path, $png), RuntimeException::class, 'The base rendering could not be stored.');
+                throw_unless($disk->put($path.'.layers.json', $layersJson), RuntimeException::class, 'The display layers could not be stored.');
+                $published = DB::transaction(function () use ($content, $hash, $inputHash, $path, $disk, $requireCurrent): ?Content {
+                    $current = Content::query()->lockForUpdate()->findOrFail($content->id);
+                    throw_unless($current->active === $content->active, RuntimeException::class, 'The content status changed while its base rendering was being generated.');
+                    $inputs = ['active', 'base_width', 'base_height', 'rotation', 'language', 'rendering_mode', 'layout'];
+                    if ($current->only($inputs) !== $content->only($inputs)) {
+                        throw_if($requireCurrent, RuntimeException::class, 'The content changed while its base rendering was being generated.');
+
+                        return null;
+                    }
+                    $content = $current;
+                    if ($hash === $content->base_render_hash && is_string($content->base_render_path)
+                        && $disk->exists($content->base_render_path) && $disk->exists($content->base_render_path.'.layers.json')) {
+                        $content->base_render_input_hash = $inputHash;
+                        $content->save();
+
+                        return $content;
+                    }
+
+                    $previousPath = $content->base_render_path;
+                    $content->base_render_path = $path;
+                    $content->base_render_hash = $hash;
+                    $content->base_render_input_hash = $inputHash;
+                    $content->base_rendered_at = now();
+                    $content->save();
+                    DB::afterCommit(function () use ($disk, $previousPath): void {
+                        if (is_string($previousPath)) {
+                            report_unless($disk->delete([$previousPath, $previousPath.'.layers.json']), new RuntimeException('The previous base rendering could not be removed.'));
+                        }
+                    });
+
+                    return $content;
+                });
             } catch (Throwable $exception) {
-                report_unless($disk->delete($path), new RuntimeException('The unpublished base rendering could not be removed.'));
+                if (! Content::query()->where('base_render_path', $path)->exists()) {
+                    report_unless($disk->delete([$path, $path.'.layers.json']), new RuntimeException('The unpublished base rendering could not be removed.'));
+                }
                 throw $exception;
             }
-            DB::afterCommit(function () use ($disk, $previousPath): void {
-                if (is_string($previousPath)) {
-                    report_unless($disk->delete($previousPath), new RuntimeException('The previous base rendering could not be removed.'));
-                }
-            });
+            if ($published?->base_render_path !== $path) {
+                report_unless($disk->delete([$path, $path.'.layers.json']), new RuntimeException('The unpublished base rendering could not be removed.'));
+            }
 
-            return $content;
+            return new BaseRenderSnapshot($requireCurrent ? ($published ?? $content) : $content, $png, $layers, $hash);
         });
+        throw_unless($result instanceof BaseRenderSnapshot, RuntimeException::class, 'The base rendering could not be generated.');
+
+        return $result;
+    }
+
+    /**
+     * @param  list<int|array<array-key, mixed>>  $order
+     * @param  list<array<array-key, mixed>>  $elements
+     * @param  array<int, array{image: ?string, warning: ?string}>  $images
+     * @return list<DisplayLayer>
+     */
+    private function displayLayers(array $order, array $elements, array $images, Content $content): array
+    {
+        if (! array_any($order, static fn (int|array $entry): bool => is_array($entry))) {
+            return [];
+        }
+        $layers = [];
+        $group = [];
+        $groupImages = [];
+        for ($index = 0; $index <= count($order); $index++) {
+            $entry = $order[$index] ?? null;
+            if (is_int($entry)) {
+                if (isset($images[$entry])) {
+                    $groupImages[count($group)] = $images[$entry];
+                }
+                $group[] = $elements[$entry];
+
+                continue;
+            }
+            if ($group !== []) {
+                $layers[] = ['type' => 'raster', 'png' => base64_encode($this->renderer->render(
+                    $group, $content->base_width, $content->base_height,
+                    language: $content->language, contentId: $content->id,
+                    resolvedImages: $groupImages, transparent: true,
+                ))];
+                $group = [];
+                $groupImages = [];
+            }
+            if ($entry !== null) {
+                $codeType = $entry['type'] ?? null;
+                throw_unless(is_string($codeType) && in_array($codeType, ['barcode', 'qr'], true), RuntimeException::class, 'The saved display code layer is invalid.');
+                $layers[] = ['type' => $codeType, 'element' => $entry];
+            }
+        }
+
+        return $layers;
     }
 
     /**
@@ -199,8 +289,11 @@ final class BaseContentRenderer
         ];
     }
 
-    /** @param list<array<string, mixed>> $codes */
-    private function contentHash(RasterImage $image, array $codes, int $rotation): string
+    /**
+     * @param  list<array<string, mixed>>  $codes
+     * @param  list<DisplayLayer>  $layers
+     */
+    private function contentHash(RasterImage $image, array $codes, int $rotation, array $layers): string
     {
         $hash = hash_init('sha256');
         hash_update($hash, pack('NN', $image->width(), $image->height()));
@@ -213,6 +306,12 @@ final class BaseContentRenderer
             hash_update($hash, $row);
         }
         hash_update($hash, json_encode(['rotation' => $rotation, 'codes' => $codes], JSON_THROW_ON_ERROR));
+        if ($layers !== []) {
+            hash_update($hash, json_encode(array_map(
+                static fn (array $layer): string => $layer['type'] === 'raster' ? $layer['png'] : 'barcode',
+                $layers,
+            ), JSON_THROW_ON_ERROR));
+        }
 
         return hash_final($hash);
     }

@@ -219,13 +219,112 @@ test('barcodes render sharp bars centered inside a white quiet zone', function (
         'type' => 'barcode',
         'width' => 140,
         'height' => 20,
-        'settings' => ['value' => 'A', 'format' => 'code128'],
+        'settings' => ['value' => 'A', 'format' => 'code128', 'show_text' => false],
     ]], 140, 20));
 
     expect($image->colorAt(0, 0)->toHex())->toBe('ffffff')
-        ->and($image->colorAt(23, 10)->toHex())->toBe('ffffff')
-        ->and($image->colorAt(24, 10)->toHex())->toBe('000000')
-        ->and($image->colorAt(28, 10)->toHex())->toBe('ffffff');
+        ->and($image->colorAt(23, 4)->toHex())->toBe('ffffff')
+        ->and($image->colorAt(24, 4)->toHex())->toBe('000000')
+        ->and($image->colorAt(28, 4)->toHex())->toBe('ffffff');
+});
+
+test('barcode bitmap labels contain only the bar color and white pixels', function (string $format, string $value, int $width): void {
+    $image = resolve(ImageManagerInterface::class)->decodeBinary(resolve(ContentLayoutRenderer::class)->render([[
+        'type' => 'barcode', 'width' => $width, 'height' => 80,
+        'style' => ['color' => '#1267AB'],
+        'settings' => ['value' => $value, 'format' => $format, 'show_text' => true],
+    ]], $width, 80));
+    $colors = [];
+    $labelInk = 0;
+    for ($y = 0; $y < 80; $y++) {
+        for ($x = 0; $x < $width; $x++) {
+            $color = $image->colorAt($x, $y)->toHex();
+            $colors[$color] = true;
+            if ($y >= 75 && $color === '1267ab') {
+                $labelInk++;
+            }
+        }
+    }
+
+    expect(array_keys($colors))->toEqualCanonicalizing(['ffffff', '1267ab'])
+        ->and($labelInk)->toBeGreaterThan(0);
+})->with([
+    'Code 128' => ['code128', '12345', 110],
+    'EAN-8' => ['ean', '9638507', 81],
+    'EAN-13' => ['ean', '400638133393', 117],
+]);
+
+test('barcode labels retain their size when only element height changes', function (string $format, string $value, int $width): void {
+    $renderer = resolve(ContentLayoutRenderer::class);
+    $element = [
+        'type' => 'barcode',
+        'width' => $width,
+        'height' => 100,
+        'settings' => ['value' => $value, 'format' => $format, 'show_text' => true],
+    ];
+    $short = resolve(ImageManagerInterface::class)->decodeBinary($renderer->render([$element], $width, 100));
+    $element['height'] = 160;
+    $tall = resolve(ImageManagerInterface::class)->decodeBinary($renderer->render([$element], $width, 160));
+
+    $shortPixels = [];
+    $tallPixels = [];
+    for ($y = 0; $y < 50; $y++) {
+        for ($x = 0; $x < $width; $x++) {
+            $shortPixels[] = $short->colorAt($x, 50 + $y)->toHex();
+            $tallPixels[] = $tall->colorAt($x, 110 + $y)->toHex();
+        }
+    }
+
+    expect($shortPixels)->toBe($tallPixels);
+})->with([
+    'Code 128' => ['code128', '12345', 110],
+    'EAN-8' => ['ean', '9638507', 81],
+    'EAN-13' => ['ean', '400638133393', 117],
+    'wide Code 128' => ['code128', '12345', 600],
+    'wide EAN-8' => ['ean', '9638507', 600],
+    'wide EAN-13' => ['ean', '400638133393', 600],
+]);
+
+test('barcode labels are not shrunk to preserve bars in an element that is too short', function (): void {
+    $renderer = resolve(ContentLayoutRenderer::class);
+    $element = [
+        'type' => 'barcode', 'width' => 140, 'height' => 10,
+        'settings' => ['value' => 'A', 'format' => 'code128', 'show_text' => true],
+    ];
+    $withText = resolve(RasterPainter::class)->readBinary($renderer->render([$element], 140, 10));
+    $element['settings']['show_text'] = false;
+    $withoutText = resolve(RasterPainter::class)->readBinary($renderer->render([$element], 140, 10));
+
+    expect($withText->rgb(24, 0))->toBe(0xFFFFFF)
+        ->and($withoutText->rgb(24, 0))->toBe(0x000000);
+});
+
+test('EAN leading digit grows with the barcode module width', function (): void {
+    $renderer = resolve(ContentLayoutRenderer::class);
+    $element = [
+        'type' => 'barcode',
+        'width' => 117,
+        'height' => 120,
+        'settings' => ['value' => '400638133393', 'format' => 'ean', 'show_text' => true],
+    ];
+    $small = resolve(ImageManagerInterface::class)->decodeBinary($renderer->render([$element], 117, 120));
+    $element['width'] = 234;
+    $large = resolve(ImageManagerInterface::class)->decodeBinary($renderer->render([$element], 234, 120));
+    $smallInk = 0;
+    $largeInk = 0;
+    for ($y = 95; $y < 120; $y++) {
+        for ($x = 0; $x < 22; $x++) {
+            if ($x < 11 && $small->colorAt($x, $y)->toHex() !== 'ffffff') {
+                $smallInk++;
+            }
+            if ($large->colorAt($x, $y)->toHex() !== 'ffffff') {
+                $largeInk++;
+            }
+        }
+    }
+
+    expect($smallInk)->toBeGreaterThan(0)
+        ->and($largeInk)->toBeGreaterThan($smallInk);
 });
 
 test('EAN guard bars extend beyond data bars and use the selected color', function (): void {
@@ -241,6 +340,86 @@ test('EAN guard bars extend beyond data bars and use the selected color', functi
         ->and($image->colorAt(114, 55)->toHex())->toBe('1267ab')
         ->and($image->colorAt(206, 55)->toHex())->toBe('1267ab')
         ->and($image->colorAt(34, 55)->toHex())->toBe('ffffff');
+});
+
+test('wide barcode labels retain the horizontal stroke of seven at limited element height', function (int $height): void {
+    $image = resolve(RasterPainter::class)->readBinary(resolve(ContentLayoutRenderer::class)->render([[
+        'type' => 'barcode', 'width' => 600, 'height' => $height,
+        'settings' => ['value' => '777777777777', 'format' => 'ean', 'show_text' => true],
+    ]], 600, $height));
+    $rows = [];
+    for ($y = $height - 44; $y < $height; $y++) {
+        $ink = 0;
+        for ($x = 27; $x < 62; $x++) {
+            $ink += $image->rgb($x, $y) === 0 ? 1 : 0;
+        }
+        if ($ink > 0) {
+            $rows[] = $ink;
+        }
+    }
+
+    expect($rows)->not->toBeEmpty()
+        ->and($rows[0])->toBeGreaterThanOrEqual(6);
+})->with([100, 200]);
+
+test('large barcode labels use scalable monospace glyphs with only solid foreground pixels', function (string $format, string $value, int $width): void {
+    $image = resolve(RasterPainter::class)->readBinary(resolve(ContentLayoutRenderer::class)->render([[
+        'type' => 'barcode', 'width' => $width, 'height' => 160,
+        'settings' => ['value' => $value, 'format' => $format, 'show_text' => true],
+        'style' => ['color' => '#1267AB'],
+    ]], $width, 160));
+    $colors = [];
+    $inkRows = [];
+    $partialBlocks = 0;
+    for ($y = 143; $y < 159; $y += 2) {
+        for ($x = 0; $x < $width; $x += 2) {
+            $ink = 0;
+            for ($dy = 0; $dy < 2; $dy++) {
+                for ($dx = 0; $dx < 2; $dx++) {
+                    $color = $image->rgb($x + $dx, $y + $dy);
+                    $colors[$color] = true;
+                    if ($color === 0x1267AB) {
+                        $ink++;
+                        $inkRows[$y + $dy] = true;
+                    }
+                }
+            }
+            if ($ink > 0 && $ink < 4) {
+                $partialBlocks++;
+            }
+        }
+    }
+
+    expect(array_keys($colors))->toEqualCanonicalizing([0xFFFFFF, 0x1267AB])
+        ->and(count($inkRows))->toBeGreaterThanOrEqual(10)
+        ->and($partialBlocks)->toBeGreaterThan(0);
+})->with([
+    'Code 128' => ['code128', '12345', 220],
+    'Code 128 with descenders' => ['code128', 'Agjp9', 220],
+    'EAN-8' => ['ean', '9638507', 162],
+    'EAN-13' => ['ean', '400638133393', 234],
+]);
+
+test('display barcode rotation preserves sharp source colors and transparent corners', function (): void {
+    $painter = resolve(RasterPainter::class);
+    $canvas = $painter->canvas(180, 100, false);
+    $painter->shape($canvas, 'rectangle', '#FF0000', '#FF0000', 0, []);
+    $barcode = resolve(ContentLayoutRenderer::class)->displayBarcode([
+        'type' => 'barcode', 'x' => 90, 'y' => 50, 'width' => 140, 'height' => 40,
+        'anchor' => 'center', 'rotation' => 17,
+        'settings' => ['value' => 'A', 'show_text' => true],
+    ], 180, 100, 180, 100);
+    $canvas->insert($barcode, 0, 0);
+    $colors = [];
+    for ($y = 0; $y < 100; $y++) {
+        for ($x = 0; $x < 180; $x++) {
+            $colors[$canvas->rgb($x, $y)] = true;
+        }
+    }
+    $colors = array_keys($colors);
+    sort($colors);
+
+    expect($colors)->toBe([0x000000, 0xFF0000, 0xFFFFFF]);
 });
 
 test('barcodes reject invalid values and formats', function (string $value, string $format, string $field): void {
@@ -297,14 +476,14 @@ test('EAN text sits below regular bars while guard bars extend into its gaps', f
         }
     }
 
-    expect($withText->colorAt(34, 44)->toHex())->toBe('1267ab')
-        ->and($withText->colorAt(34, 45)->toHex())->toBe('ffffff')
-        ->and($withText->colorAt(22, 53)->toHex())->toBe('1267ab')
-        ->and($withText->colorAt(114, 53)->toHex())->toBe('1267ab')
-        ->and($withText->colorAt(206, 53)->toHex())->toBe('1267ab')
-        ->and($withText->colorAt(22, 54)->toHex())->toBe('ffffff')
-        ->and($withText->colorAt(114, 54)->toHex())->toBe('ffffff')
-        ->and($withText->colorAt(206, 54)->toHex())->toBe('ffffff')
+    expect($withText->colorAt(34, 39)->toHex())->toBe('1267ab')
+        ->and($withText->colorAt(34, 40)->toHex())->toBe('ffffff')
+        ->and($withText->colorAt(22, 50)->toHex())->toBe('1267ab')
+        ->and($withText->colorAt(114, 50)->toHex())->toBe('1267ab')
+        ->and($withText->colorAt(206, 50)->toHex())->toBe('1267ab')
+        ->and($withText->colorAt(22, 51)->toHex())->toBe('ffffff')
+        ->and($withText->colorAt(114, 51)->toHex())->toBe('ffffff')
+        ->and($withText->colorAt(206, 51)->toHex())->toBe('ffffff')
         ->and($labelHasInk)->toBeTrue()
         ->and($leadingDigitHasInk)->toBeTrue()
         ->and($blackTextHasInk)->toBeFalse()
@@ -611,9 +790,9 @@ test('content previews use the bound raster painter', function (): void {
             $this->delegate->text($image, $text, $x, $baseline, $fontPath, $fontSize, $color);
         }
 
-        public function bitmapText(string $text, string $color): RasterImage
+        public function bitmapText(string $text, string $color, int $font = 5, bool $transparent = false): RasterImage
         {
-            return $this->delegate->bitmapText($text, $color);
+            return $this->delegate->bitmapText($text, $color, $font, $transparent);
         }
 
         public function textBounds(string $text, string $fontPath, int $fontSize): array

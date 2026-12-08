@@ -87,16 +87,57 @@ and zero-run blocks and must not be decoded using the V1 size formula.
 Both `hash` and `response_id` are SHA-256 of the entire EPD2 body, including
 its header. Byte-identical EPD2 bodies have the same response ID and share one
 stored file, even when requested by different contents. A changed body gets a
-new response ID; when a new base render invalidates the old body, its response
-ID returns `404` rather than delivering different bytes.
+new response ID. Previously issued IDs keep delivering their original bytes
+until normal expiry, deactivation, or deletion; they never deliver a newer body.
 
 Display variants are rendered on demand and shared when all effective inputs
 match. Requests for the same missing variant wait up to 30 seconds; a timeout
 does not cancel the rendering already in progress. Variants are removed after
-10 days without access, on deactivation, or after a successful base-render
-change. Failed renders retain the last successful base and variants.
+10 days without access, on deactivation, or on deletion.
+Failed renders retain the last successful base and variants.
+Image computation runs outside database transactions. Each display calculation
+freezes stand X, including settings, resolved data, and layers. Concurrent edits
+do not cancel it: it finishes and publishes its own immutable transfer without
+overwriting newer base metadata. New requests use the newer saved stand.
+Short publication transactions still reject inactive or deleted content.
+Layout saving does not wait for image computation.
+The variant is cached only after successful publication, not when rendering starts.
+Base renders are serialized by a per-content cache lock; identical display requests
+continue to share the existing per-variant cache lock.
+Display requests use the existing webserver workers and wait synchronously for
+their image; no separate server-side worker pool is required.
 
-QR codes and barcodes are temporarily omitted from display output. Weather,
+Code 128, EAN-8, and EAN-13 barcodes are generated at the actual display
+resolution, with integer module widths, proportional labels, white quiet zones,
+and nearest-palette colors without dithering or interpolation. Their positions,
+anchors, rotations, visibility, and front/back ordering are preserved. Normal
+layers are scaled and palette-reduced before the next barcode is inserted;
+foreground normal layers can still cover a barcode.
+Already palette-mapped barcode layers are composited directly, without another
+full-display palette pass per code. Normal layers retain their compositing and
+dithering behavior.
+Labels at one-pixel module width retain the 5-by-8 bitmap font. At module widths
+of two pixels or more, labels use the bundled Cousine monospace font.
+Label size depends only on module width, with glyphs fitted to their digit slots,
+never on element height. Insufficient height can leave no room for data bars or
+clip the label; increase element height or hide the text in that case.
+A neutral black-on-white text mask is thresholded at
+50% coverage before drawing solid foreground pixels; no antialiasing shades reach
+the output. Bars and labels
+use the same foreground color, mapped once to the nearest display color before
+rendering; palette reduction cannot introduce a different label color.
+Barcode variants have a separate composition cache identity, so transfers
+cached before display-resolution composition or hybrid labels are not reused.
+
+Successful base renders also store a private `.layers.json` snapshot beside
+the code-free PNG. It contains barcode configuration and transparent normal
+layers, so scheduled content does not mix a saved base render with newer layout
+or external data. Missing snapshots are rebuilt on the next display request;
+invalid snapshots fail explicitly. These files are published and removed with
+their base render. Barcode-only changes select new version-keyed variants after
+a successful base render; previously issued transfers remain available.
+
+QR codes are temporarily omitted from display output. Weather,
 calendar, news, and chart elements are not available for base rendering.
 Automatic scheduled rendering is not implemented: scheduled content uses its
 last successful base rendering, or renders once on its first request if none

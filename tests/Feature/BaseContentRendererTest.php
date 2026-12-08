@@ -21,6 +21,7 @@ use Illuminate\Notifications\SendQueuedNotifications;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Date;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Notification;
@@ -63,6 +64,9 @@ test('a QR-only change alters the shared content hash without drawing the code o
 
     expect($second->base_render_hash)->not->toBe($firstHash)
         ->and(Storage::disk('local')->get($second->base_render_path))->toBe($firstImage);
+
+    $layers = json_decode(Storage::disk('local')->get($second->base_render_path.'.layers.json'), true, 512, JSON_THROW_ON_ERROR);
+    expect(array_filter($layers, static fn (array $layer): bool => ($layer['type'] ?? null) === 'qr'))->not->toBe([]);
 });
 
 test('a barcode-only change alters the shared content hash', function (): void {
@@ -100,6 +104,83 @@ test('unchanged static content is not rendered again', function (): void {
 
     expect($second->base_render_hash)->toBe($first->base_render_hash);
 });
+
+test('base image computation does not hold a content transaction or overwrite concurrent metadata edits', function (): void {
+    Storage::fake('local');
+    $content = Content::factory()->create(['base_width' => 20, 'base_height' => 20]);
+    $level = DB::transactionLevel();
+    $delegate = resolve(InterventionRasterPainter::class);
+    $painter = Mockery::mock(RasterPainter::class);
+    $painter->shouldReceive('canvas')->once()->andReturnUsing(function (int $width, int $height, bool $transparent) use ($content, $level, $delegate): RasterImage {
+        expect(DB::transactionLevel())->toBe($level);
+        Content::query()->findOrFail($content->id)->update(['name' => 'Edited while rendering']);
+
+        return $delegate->canvas($width, $height, $transparent);
+    });
+    $painter->shouldReceive('readBinary')->andReturnUsing($delegate->readBinary(...));
+    $this->app->instance(RasterPainter::class, $painter);
+
+    $rendered = resolve(BaseContentRenderer::class)->render($content);
+
+    expect($rendered->name)->toBe('Edited while rendering')
+        ->and($content->refresh()->base_render_hash)->toBe($rendered->base_render_hash);
+});
+
+test('base renders discard results when render inputs change during computation', function (): void {
+    Storage::fake('local');
+    $content = Content::factory()->create(['base_width' => 20, 'base_height' => 20]);
+    $previous = resolve(BaseContentRenderer::class)->render($content);
+    $oldPath = $previous->base_render_path;
+    $oldHash = $previous->base_render_hash;
+    $content->update(['base_width' => 21]);
+    $delegate = resolve(InterventionRasterPainter::class);
+    $painter = Mockery::mock(RasterPainter::class);
+    $painter->shouldReceive('canvas')->once()->andReturnUsing(function (int $width, int $height, bool $transparent) use ($content, $delegate): RasterImage {
+        Content::query()->findOrFail($content->id)->update(['base_width' => 22]);
+
+        return $delegate->canvas($width, $height, $transparent);
+    });
+    $painter->shouldReceive('readBinary')->andReturnUsing($delegate->readBinary(...));
+    $this->app->instance(RasterPainter::class, $painter);
+
+    expect(fn () => resolve(BaseContentRenderer::class)->render($content))
+        ->toThrow(RuntimeException::class, 'The content changed while its base rendering was being generated.');
+    expect($content->refresh()->base_width)->toBe(22)
+        ->and($content->base_render_path)->toBe($oldPath)
+        ->and($content->base_render_hash)->toBe($oldHash);
+    Storage::disk()->assertExists([$oldPath, $oldPath.'.layers.json']);
+});
+
+test('display snapshots retain frozen inputs and only publish a still-current base', function (string $change): void {
+    Storage::fake('local');
+    $content = Content::factory()->create(['base_width' => 20, 'base_height' => 20, 'dithering' => 'ordered']);
+    $previous = resolve(BaseContentRenderer::class)->render($content);
+    $oldPath = $previous->base_render_path;
+    $content->update(['base_width' => 21]);
+    $delegate = resolve(InterventionRasterPainter::class);
+    $painter = Mockery::mock(RasterPainter::class);
+    $painter->shouldReceive('canvas')->once()->andReturnUsing(function (int $width, int $height, bool $transparent) use ($content, $delegate, $change): RasterImage {
+        Content::query()->findOrFail($content->id)->update($change === 'dimensions' ? ['base_width' => 22] : ['dithering' => 'none']);
+
+        return $delegate->canvas($width, $height, $transparent);
+    });
+    $painter->shouldReceive('readBinary')->andReturnUsing($delegate->readBinary(...));
+    $this->app->instance(RasterPainter::class, $painter);
+
+    $snapshot = resolve(BaseContentRenderer::class)->displaySnapshot($content);
+
+    expect($snapshot->content->base_width)->toBe(21)
+        ->and($snapshot->content->dithering)->toBe('ordered')
+        ->and($delegate->readBinary($snapshot->png)->width())->toBe(21);
+    $content->refresh();
+    if ($change === 'dimensions') {
+        expect($content->base_width)->toBe(22)
+            ->and($content->base_render_path)->toBe($oldPath);
+    } else {
+        expect($content->dithering)->toBe('none')
+            ->and($content->base_render_path)->not->toBe($oldPath);
+    }
+})->with(['dimensions', 'dithering']);
 
 test('changed render inputs reuse the existing image when the rendered pixels are unchanged', function (): void {
     Storage::fake('local');
@@ -171,6 +252,42 @@ test('an unpublished base render file is removed if saving its path fails', func
         ->and($content->refresh()->base_render_path)->toBeNull();
 });
 
+test('changing normal foreground layers changes the shared hash even when base pixels stay identical', function (): void {
+    Storage::fake('local');
+    $shape = ['type' => 'shape', 'width' => 140, 'height' => 40, 'settings' => ['fill_color' => 'red', 'stroke_width' => 0]];
+    $barcode = ['type' => 'barcode', 'width' => 140, 'height' => 40, 'settings' => ['value' => 'A']];
+    $content = Content::factory()->create([
+        'base_width' => 140, 'base_height' => 40,
+        'layout' => ['elements' => [$shape, $barcode, $shape]],
+    ]);
+    $renderer = resolve(BaseContentRenderer::class);
+    $first = $renderer->render($content);
+    $hash = $first->base_render_hash;
+    $png = Storage::disk()->get($first->base_render_path);
+    $content->update(['layout' => ['elements' => [$shape, $barcode]]]);
+
+    $second = $renderer->render($content);
+
+    expect(Storage::disk()->get($second->base_render_path))->toBe($png)
+        ->and($second->base_render_hash)->not->toBe($hash);
+});
+
+test('missing display layers are rebuilt alongside an existing base render', function (): void {
+    Storage::fake('local');
+    $content = Content::factory()->create(['base_width' => 20, 'base_height' => 20]);
+    $renderer = resolve(BaseContentRenderer::class);
+    $first = $renderer->render($content);
+    $oldPath = $first->base_render_path;
+    Storage::disk()->delete($oldPath.'.layers.json');
+
+    $second = $renderer->render($content);
+
+    expect($second->base_render_path)->not->toBe($oldPath)
+        ->and($second->base_render_hash)->toBe($first->base_render_hash);
+    Storage::disk()->assertExists($second->base_render_path.'.layers.json');
+    Storage::disk()->assertMissing($oldPath);
+});
+
 test('time-dependent content is rendered again when its displayed date changes', function (): void {
     Storage::fake('local');
     config(['app.timezone' => 'UTC']);
@@ -224,6 +341,33 @@ test('changes to an uploaded image at the same path change the base rendering', 
     $second = resolve(BaseContentRenderer::class)->render($content);
 
     expect($second->base_render_hash)->not->toBe($firstHash);
+});
+
+test('normal image layers around codes retain the resolved image snapshot', function (): void {
+    Storage::fake('local');
+    $painter = resolve(RasterPainter::class);
+    $content = Content::factory()->create(['base_width' => 80, 'base_height' => 60]);
+    $image = $painter->canvas(4, 4, false);
+    $painter->shape($image, 'rectangle', 'red', 'red', 0, []);
+    $path = resolve(ContentImages::class)->store($content->id, $image->png());
+    $content->update(['layout' => ['elements' => [
+        ['type' => 'qr', 'width' => 60, 'height' => 60, 'settings' => ['value' => 'snapshot']],
+        ['type' => 'image', 'x' => 60, 'width' => 20, 'height' => 60, 'settings' => ['asset' => $path, 'mode' => 'fill']],
+    ]]]);
+
+    $snapshot = resolve(BaseContentRenderer::class)->displaySnapshot($content);
+    Storage::disk()->put($path, $painter->canvas(4, 4, false)->png());
+
+    expect(array_column($snapshot->layers, 'type'))->toBe(['qr', 'raster']);
+    $layer = $painter->readBinary(base64_decode($snapshot->layers[1]['png'], true));
+    $base = $painter->readBinary($snapshot->png);
+    expect($layer->rgb(70, 30))->toBe(0xFF0000)
+        ->and($base->rgb(70, 30))->toBe(0xFF0000)
+        ->and($base->rgb(10, 30))->toBe(0xFFFFFF);
+    $decoded = resolve(ImageManagerInterface::class)->decodeBinary($layer->png());
+    expect($decoded->colorAt(10, 30)->isClear())->toBeTrue();
+    $stored = json_decode(Storage::disk()->get($content->refresh()->base_render_path.'.layers.json'), true, 512, JSON_THROW_ON_ERROR);
+    expect($stored)->toBe($snapshot->layers);
 });
 
 test('a stale external image is reused without rendering and still reports its warning', function (): void {

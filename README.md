@@ -24,12 +24,17 @@ hashing are governed by this project's own requirements.
 - Assign each content a permanent numeric content ID, visible in the content
   detail and setup overview.
 - Serve managed content through EPD2 with on-demand, shared display variants.
+- Keep layout saving responsive while display images are being computed.
+- Complete display requests from a frozen snapshot despite concurrent edits;
+  retain immutable transfers until normal expiry.
+- Render Code 128, EAN-8, and EAN-13 barcodes at display resolution with sharp
+  modules, sharp pixel/monospace labels, and preserved element ordering.
 - Passwordless sign-in with passkeys.
 - TOTP-based session elevation for Admin and Setup users for future sensitive actions.
 - View assigned content in the setup overview.
 
 The project is under development. Weather, calendar, and news elements are
-currently placeholders. QR codes and barcodes are temporarily omitted from
+currently placeholders. QR codes are temporarily omitted from
 display output, and automatic scheduled content rendering is not yet available.
 Overview previews currently show the code-free base render; the target
 specification requires separately composited QR/barcodes, which is not yet

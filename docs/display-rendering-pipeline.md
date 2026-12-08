@@ -3,7 +3,7 @@
 The **target pipeline** according to the
 [specification](../AI-INSTRUCTIONS.md#11-rendering-architecture-pipeline-caching-and-errors).
 **Orange / TODO** marks steps that are not yet implemented; external images
-are already supported.
+and display-resolution barcodes are already supported.
 
 The pipeline is split into six diagrams for readability in print and PDF.
 Numbered continuation nodes refer to the sections below; diagram 3 is a
@@ -122,8 +122,8 @@ flowchart TD
     class PREVIEW pending
 ```
 
-The internal content hash covers base pixels, content rotation and the
-separately retained QR/barcode data and placement. Only a changed hash after
+The internal content hash covers base pixels, content rotation, normal layer
+composition around barcodes, and separately retained QR/barcode data and placement. Only a changed hash after
 successful rendering invalidates derived output. A failed render retains the
 last-good base, preview and variants.
 
@@ -132,6 +132,10 @@ The overview preview is a separate, unrotated composition of the last
 successful base render and its QR/barcodes. It must not replace the code-free
 base image used by the display pipeline. The editor preview already includes
 codes; adding them to the overview preview is not yet implemented.
+Successful base renders also publish a private `.layers.json` companion
+containing transparent normal layers and barcode configuration. Display
+variants use this snapshot, not a newer layout or freshly resolved external
+data. The companion is replaced and removed with its base render.
 
 ## 5. Display-variant cache and delivery
 
@@ -173,18 +177,17 @@ flowchart TD
     START(["Called from 5 · Generate missing variant"])
     SCALE["Transform dimensions to content orientation;<br/>scale proportionally and center"]
     PALETTE["Composite transparency;<br/>reduce palette and apply dithering"]
-    QR["Insert QR/barcodes<br/>at display resolution · TODO"]
+    BARCODE["Insert barcodes at display resolution;<br/>preserve normal foreground layers"]
+    QR["Insert QR codes<br/>at display resolution"]
     ENCODE["Rotate during EPD2 encoding;<br/>generate header and color planes"]
     STORE["Store EPD2 once by body hash;<br/>use hash as response_id"]
     RETURN(["Return cached variant to 5"])
 
-    START --> SCALE --> PALETTE --> QR --> ENCODE --> STORE --> RETURN
+    START --> SCALE --> PALETTE --> BARCODE --> QR --> ENCODE --> STORE --> RETURN
 
-    classDef pending fill:#fff3cd,stroke:#b7791f,color:#663c00
-    class QR pending
 ```
 
-QR/barcodes use integer module sizes without interpolation or dithering.
+Barcodes use integer module sizes without interpolation or dithering.
 Their colors map to the display palette, and composition preserves the
 original element stacking order. Content rotation applies only during EPD2
 encoding. The API image hash is **SHA-256 of the entire EPD2 body**, including
@@ -203,8 +206,8 @@ failures, follow the error handling described in section 5.
 
 ## Current implementation gaps
 
-Automatic scheduled rendering, QR/barcode composition in overview previews
-and display output, and external elements other than images are not yet
+Automatic scheduled rendering, QR/barcode composition in overview previews,
+and external elements other than images are not yet
 implemented.
 
 For details on the current implementation, see

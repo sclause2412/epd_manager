@@ -12,6 +12,7 @@ use App\Services\Epd2\DisplayRasterEncoder;
 use App\Services\Epd2\Epd2Encoder;
 use App\Services\Epd2\ImageProcessor;
 use App\Services\Rendering\BaseContentRenderer;
+use App\Services\Rendering\DisplayBarcodeComposer;
 use App\Support\ContentDimensionValidator;
 use Illuminate\Contracts\Cache\Lock;
 use Illuminate\Support\Facades\Cache;
@@ -23,6 +24,8 @@ use Throwable;
 
 final class DisplayVariantCache
 {
+    public const CODE_COMPOSITION_VERSION = 'qr-code-composition-v1';
+
     private bool $checkedBase = false;
 
     public function __construct(
@@ -88,10 +91,13 @@ final class DisplayVariantCache
 
         $result = Cache::lock('display-variant:'.$requestKey, 3600)->block(30, function () use ($content, $width, $height, $names, $colors, $version): DisplayVariant {
             $content = Content::query()->findOrFail($content->id);
+            $snapshot = null;
             throw_unless(in_array($content->rendering_mode, ['live', 'scheduled'], true), RuntimeException::class, 'The content rendering mode is invalid.');
             if ($content->rendering_mode === 'live' || ! is_string($content->base_render_hash)
-                || ! is_string($content->base_render_path) || ! Storage::disk()->exists($content->base_render_path)) {
-                $content = $this->baseRenderer->render($content);
+                || ! is_string($content->base_render_path) || ! Storage::disk()->exists($content->base_render_path)
+                || ! Storage::disk()->exists($content->base_render_path.'.layers.json')) {
+                $snapshot = $this->baseRenderer->displaySnapshot($content);
+                $content = $snapshot->content;
                 $this->checkedBase = true;
             }
             $publishedPath = null;
@@ -99,9 +105,12 @@ final class DisplayVariantCache
             $bodyLock = null;
             $bodyLockAcquired = false;
             try {
-                return DB::transaction(function () use ($content, $width, $height, $names, $colors, $version, &$publishedPath, &$bodyLock, &$bodyLockAcquired): DisplayVariant {
-                    $content = Content::query()->lockForUpdate()->findOrFail($content->id);
-                    throw_unless($content->active, RuntimeException::class, 'The content is inactive.');
+                $prepared = DB::transaction(function () use ($content, $snapshot, $width, $height, $names, $colors, $version): array {
+                    $current = Content::query()->lockForUpdate()->findOrFail($content->id);
+                    throw_unless($current->active, RuntimeException::class, 'The content is inactive.');
+                    if ($snapshot === null) {
+                        $content = $current;
+                    }
                     throw_unless(ContentDimensionValidator::isCompatible(
                         $content->base_width, $content->base_height,
                         $content->allowed_width_min, $content->allowed_width_max,
@@ -110,31 +119,29 @@ final class DisplayVariantCache
                         $width, $height, $content->rotation,
                     ), DisplayDimensionsIncompatible::class, 'The display dimensions are incompatible with this content.');
                     throw_unless(in_array($content->dithering, ['ordered', 'none'], true), RuntimeException::class, 'The content dithering setting is invalid.');
-                    throw_unless(is_string($content->base_render_hash) && is_string($content->base_render_path), RuntimeException::class, 'The base rendering is unavailable.');
+                    if ($snapshot === null) {
+                        throw_unless(is_string($content->base_render_hash) && is_string($content->base_render_path), RuntimeException::class, 'The base rendering is unavailable.');
+                        $layersJson = Storage::disk()->get($content->base_render_path.'.layers.json');
+                        throw_unless(is_string($layersJson), RuntimeException::class, 'The saved display layers could not be read.');
+                        $layers = DisplayBarcodeComposer::decodeLayers($layersJson);
+                        $baseHash = $content->base_render_hash;
+                        $png = Storage::disk()->get($content->base_render_path);
+                    } else {
+                        $layers = $snapshot->layers;
+                        $baseHash = $snapshot->hash;
+                        $png = $snapshot->png;
+                    }
                     $key = hash('sha256', json_encode([
-                        $content->id, $content->base_render_hash, $width, $height,
+                        $content->id, $baseHash, $width, $height,
                         $content->rotation, $content->dithering, '#FFFFFF', $names, $colors, 'EPD2', $version,
+                        ...($layers === [] ? [] : [self::CODE_COMPOSITION_VERSION]),
                     ], JSON_THROW_ON_ERROR));
                     $variant = DisplayVariant::query()->find($key);
                     if ($variant !== null && Storage::disk()->exists($variant->path)) {
                         try {
                             $binary = $this->body($variant);
-                            $bodyLock = Cache::lock('display-variant-body:'.$variant->body_hash, 3600);
-                            $bodyLock->block(30);
-                            $bodyLockAcquired = true;
-                            $publishedPath = $this->storeBody($variant->body_hash, $binary);
-                            if ($variant->path !== $publishedPath) {
-                                $oldPath = $variant->path;
-                                $variant->path = $publishedPath;
-                                self::removeUnreferencedFiles([$oldPath]);
-                            }
-                            if ($variant->response_id !== $variant->body_hash) {
-                                $variant->response_id = $variant->body_hash;
-                            }
-                            $variant->last_accessed_at = now();
-                            $variant->save();
 
-                            return $variant;
+                            return ['content' => $content, 'key' => $key, 'binary' => $binary, 'old_path' => $variant->path];
                         } catch (RuntimeException $exception) {
                             report($exception);
                             self::remove($variant);
@@ -144,17 +151,26 @@ final class DisplayVariantCache
                     if ($variant !== null) {
                         $variant->delete();
                     }
-                    $png = Storage::disk()->get($content->base_render_path);
                     throw_unless(is_string($png), RuntimeException::class, 'The base rendering could not be read.');
-                    $binary = $this->encoder->encode($png, $width, $height, $content->rotation, '#FFFFFF', $colors, $content->dithering === 'ordered', $version);
-                    $hash = hash('sha256', $binary);
-                    $bodyLock = Cache::lock('display-variant-body:'.$hash, 3600);
-                    $bodyLock->block(30);
-                    $bodyLockAcquired = true;
-                    $publishedPath = $this->storeBody($hash, $binary);
 
-                    return DisplayVariant::query()->create([
-                        'id' => $key,
+                    return ['content' => $content, 'key' => $key, 'png' => $png, 'layers' => $layers];
+                });
+                $content = $prepared['content'];
+                $binary = $prepared['binary'] ?? $this->encoder->encode(
+                    $prepared['png'], $width, $height, $content->rotation, '#FFFFFF', $colors,
+                    $content->dithering === 'ordered', $version, $prepared['layers'],
+                );
+                $hash = hash('sha256', $binary);
+                $bodyLock = Cache::lock('display-variant-body:'.$hash, 3600);
+                $bodyLock->block(30);
+                $bodyLockAcquired = true;
+                $publishedPath = $this->storeBody($hash, $binary);
+
+                return DB::transaction(function () use ($content, $prepared, $hash, $binary, $publishedPath, $width, $height, $version): DisplayVariant {
+                    $current = Content::query()->lockForUpdate()->findOrFail($content->id);
+                    throw_unless($current->active, RuntimeException::class, 'The content is inactive.');
+
+                    $variant = DisplayVariant::query()->updateOrCreate(['id' => $prepared['key']], [
                         'content_id' => $content->id,
                         'response_id' => $hash,
                         'body_hash' => $hash,
@@ -165,6 +181,11 @@ final class DisplayVariantCache
                         'size' => strlen($binary),
                         'last_accessed_at' => now(),
                     ]);
+                    if (isset($prepared['old_path']) && $prepared['old_path'] !== $publishedPath) {
+                        self::removeUnreferencedFiles([$prepared['old_path']]);
+                    }
+
+                    return $variant;
                 });
             } catch (Throwable $exception) {
                 if ($publishedPath !== null) {

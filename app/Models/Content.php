@@ -117,6 +117,12 @@ final class Content extends Model
             DisplayVariantCache::removeUnreferencedFiles($content->displayVariantPaths);
             DB::afterCommit(function () use ($content): void {
                 report_unless(Storage::disk()->deleteDirectory('display-variants/'.$content->id), new RuntimeException('The content display variants could not be removed.'));
+                if (is_string($content->base_render_path)) {
+                    report_unless(Storage::disk()->delete([
+                        $content->base_render_path,
+                        $content->base_render_path.'.layers.json',
+                    ]), new RuntimeException('The content base rendering and display layers could not be removed.'));
+                }
             });
         });
     }

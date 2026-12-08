@@ -30,8 +30,30 @@ keeps the previous successful image and hash. The display pipeline uses this
 render and hash. Weather, calendar, news and chart elements
 are not yet available for base rendering.
 
+Base rendering uses a per-content cache lock rather than holding a database row
+lock during image generation or external image resolution. Publication briefly
+locks the content and checks that render inputs have not changed. Concurrent
+metadata edits are preserved. A manual base render whose inputs changed cannot
+replace the previous successful output. Display calculations instead keep their
+frozen snapshot and finish it, even when its base render can no longer become
+current. The resulting immutable transfer remains fetchable until normal expiry;
+it never replaces newer base metadata. Deactivation and deletion still prevent
+publication and delivery.
+
+Platform saves and editor previews do not wait for display rendering locks.
+Display requests share the existing webserver workers; foreground capacity is
+not reserved by a separate pool.
+
 The saved base render excludes QR codes and barcodes. The editor preview
-includes them, but the overview preview currently shows only the code-free
+includes them; small barcode labels use a sharp 5-by-8 bitmap font, while larger
+labels use Cousine monospace rasterized to solid foreground pixels without
+antialiasing shades. Label size depends only on module width, not element height;
+overly short elements require increasing height or hiding text to preserve bars.
+A successful base render also saves transparent normal layers
+and barcode data in a private `.layers.json` companion file for display
+composition. Layer changes that affect barcode ordering are part of the shared
+content hash even when the flattened base pixels remain identical.
+The overview preview currently shows only the code-free
 base render. The target specification requires a separate overview preview
 that composites QR/barcodes onto the base render without changing the base
 image used by the display pipeline; this composition is not yet implemented.
@@ -43,7 +65,9 @@ encoded. The display pipeline supports proportional
 centering, CIEDE2000 palette matching, 4×4 Bayer ordered dithering, and EPD2
 rotation. Missing variants are rendered directly and shared by concurrent
 requests with identical effective inputs. Failures are retried on the high
-queue. QR/barcode composition remains outstanding; those elements are omitted
+queue. Barcodes are inserted at display resolution in their original stacking
+order, with integer modules, nearest-palette colors, and no dithering or
+interpolation. QR composition remains outstanding; QR elements are omitted
 from display output for now. The API image hash covers the complete EPD2 body
 rather than the internal shared content hash.
 The renderer resolves dates and images on each live or manual request and reuses the

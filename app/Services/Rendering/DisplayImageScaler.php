@@ -13,7 +13,7 @@ final class DisplayImageScaler
 {
     public function __construct(private readonly RasterPainter $painter) {}
 
-    public function scale(string $basePng, int $displayWidth, int $displayHeight, int $rotation, string $background): RasterImage
+    public function scale(string $basePng, int $displayWidth, int $displayHeight, int $rotation, string $background, bool $transparent = false): RasterImage
     {
         [$width, $height] = ContentDimensionValidator::contentOrientedDisplayDimensions($displayWidth, $displayHeight, $rotation);
         $image = $this->painter->readBinary($basePng);
@@ -26,9 +26,11 @@ final class DisplayImageScaler
             $image->resize($scaledWidth, $scaledHeight);
         }
 
-        $canvas = $this->painter->canvas($width, $height, false);
-        $background = LogicalColors::toHex($background);
-        $this->painter->shape($canvas, 'rectangle', $background, $background, 0, []);
+        $canvas = $this->painter->canvas($width, $height, $transparent);
+        if (! $transparent) {
+            $background = LogicalColors::toHex($background);
+            $this->painter->shape($canvas, 'rectangle', $background, $background, 0, []);
+        }
         $canvas->insert($image, intdiv($width - $scaledWidth, 2), intdiv($height - $scaledHeight, 2));
 
         return $canvas;

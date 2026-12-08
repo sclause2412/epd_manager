@@ -29,7 +29,7 @@ interface RasterPainter
 
     public function text(RasterImage $image, string $text, int $x, int $baseline, string $fontPath, int $fontSize, string $color): void;
 
-    public function bitmapText(string $text, string $color): RasterImage;
+    public function bitmapText(string $text, string $color, int $font = 5, bool $transparent = false): RasterImage;
 
     /**
      * @return array{left: int, right: int, top: int, bottom: int}

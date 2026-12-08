@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Services\Rendering\Raster;
 
+use GdImage;
 use Intervention\Image\Format;
 use Intervention\Image\Geometry\Factories\RectangleFactory;
 use Intervention\Image\Interfaces\ImageInterface;
@@ -54,6 +55,49 @@ final class InterventionRasterImage implements RasterImage
         $this->image->rotate($angle, $background);
         $this->width = $this->image->width();
         $this->height = $this->image->height();
+    }
+
+    public function rotateNearest(float $angle, string $background): void
+    {
+        $source = clone $this->image;
+        $this->rotate($angle, $background);
+        $rotated = $source->driver()->createImage($this->width, $this->height)->fill($background);
+        $sourceNative = $source->core()->native();
+        $targetNative = $rotated->core()->native();
+        $useNativePixels = $sourceNative instanceof GdImage && $targetNative instanceof GdImage && imageistruecolor($sourceNative);
+        if ($useNativePixels) {
+            throw_unless(imagealphablending($targetNative, false) && imagesavealpha($targetNative, true), RuntimeException::class, 'Could not preserve raster transparency.');
+        }
+        $radians = deg2rad($angle);
+        $cosine = cos($radians);
+        $sine = sin($radians);
+        for ($y = 0; $y < $this->height; $y++) {
+            for ($x = 0; $x < $this->width; $x++) {
+                $relativeX = $x - (($this->width - 1) / 2);
+                $relativeY = $y - (($this->height - 1) / 2);
+                $sourceX = (int) round($cosine * $relativeX + $sine * $relativeY + (($source->width() - 1) / 2));
+                $sourceY = (int) round(-$sine * $relativeX + $cosine * $relativeY + (($source->height() - 1) / 2));
+                if ($sourceX < 0 || $sourceY < 0 || $sourceX >= $source->width() || $sourceY >= $source->height()) {
+                    continue;
+                }
+                if ($useNativePixels) {
+                    $pixel = imagecolorat($sourceNative, $sourceX, $sourceY);
+                    throw_unless(is_int($pixel), RuntimeException::class, 'Could not read the source raster pixel.');
+                    throw_unless(imagesetpixel($targetNative, $x, $y, $pixel), RuntimeException::class, 'Could not rotate the raster pixel.');
+
+                    continue;
+                }
+                $color = $source->colorAt($sourceX, $sourceY);
+                $rotated->drawRectangle(function (RectangleFactory $rectangle) use ($x, $y, $color): void {
+                    $rectangle->at($x, $y)->size(0, 0)->background($color);
+                });
+            }
+        }
+        if ($useNativePixels) {
+            throw_unless(imagealphablending($targetNative, true), RuntimeException::class, 'Could not restore raster alpha blending.');
+        }
+        $this->image = $rotated;
+        $this->bitmap = null;
     }
 
     public function insert(RasterImage $image, int $x, int $y): void

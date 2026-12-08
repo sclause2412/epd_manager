@@ -4,10 +4,13 @@ declare(strict_types=1);
 
 use App\Services\Epd2\ImageProcessor;
 use App\Services\Rendering\ContentLayoutRenderer;
+use App\Services\Rendering\Raster\InterventionRasterImage;
 use App\Services\Rendering\Raster\RasterPainter;
 use App\Support\LogicalColors;
 use Illuminate\Support\Facades\File;
+use Intervention\Image\Drivers\Imagick\Driver as ImagickDriver;
 use Intervention\Image\Format;
+use Intervention\Image\ImageManager;
 use Intervention\Image\Interfaces\ImageManagerInterface;
 
 test('EPD conversion preserves color planes and bit order across byte boundaries', function (): void {
@@ -83,6 +86,64 @@ test('raster lines handle reversed endpoints and logical colors reject invalid v
     expect(fn () => LogicalColors::toHex('not-a-color'))
         ->toThrow(InvalidArgumentException::class, 'Color must be a supported logical color or a six-digit HEX value.');
 });
+
+test('nearest rotation preserves exact colors with the optional Imagick driver', function (): void {
+    if (! extension_loaded('imagick')) {
+        test()->markTestSkipped('Optional Imagick driver is unavailable.');
+    }
+    $image = new InterventionRasterImage(ImageManager::usingDriver(ImagickDriver::class)->createImage(3, 2)->fill('#ffffff'));
+    $painter = resolve(RasterPainter::class);
+    $painter->line($image, 0, 0, 0, 0, 'black');
+    $painter->line($image, 1, 0, 1, 0, 'red');
+    $painter->line($image, 2, 1, 2, 1, 'yellow');
+
+    $image->rotateNearest(90, '#ffffff');
+
+    expect($image->width())->toBe(2)
+        ->and($image->height())->toBe(3);
+    $pixels = [];
+    for ($y = 0; $y < 3; $y++) {
+        for ($x = 0; $x < 2; $x++) {
+            $pixels[] = $image->image()->colorAt($x, $y)->toHex();
+        }
+    }
+    expect($pixels)->toBe(['ffffff', '000000', 'ffffff', 'ff0000', 'ffff00', 'ffffff']);
+});
+
+test('oblique raster lines preserve exact thick pixel runs in both orientations', function (array $line, array $rows): void {
+    $painter = resolve(RasterPainter::class);
+    $image = $painter->canvas(7, 7, false);
+
+    $painter->line($image, $line[0], $line[1], $line[2], $line[3], 'black', 2);
+
+    for ($y = 0; $y < 7; $y++) {
+        for ($x = 0; $x < 7; $x++) {
+            expect($image->rgb($x, $y))->toBe(in_array($x, $rows[$y] ?? [], true) ? 0x000000 : 0xFFFFFF);
+        }
+    }
+})->with([
+    'horizontal major axis' => [[1, 1, 5, 3], [0 => [1], 1 => [1, 2, 3], 2 => [2, 3, 4, 5], 3 => [4, 5]]],
+    'vertical major axis' => [[1, 1, 3, 5], [1 => [0, 1], 2 => [1, 2], 3 => [1, 2], 4 => [2, 3], 5 => [2, 3]]],
+]);
+
+test('batched axis aligned lines retain exact thickness endpoints and clipping', function (array $line, array $bounds): void {
+    $painter = resolve(RasterPainter::class);
+    $image = $painter->canvas(7, 7, false);
+
+    $painter->line($image, $line[0], $line[1], $line[2], $line[3], 'black', $line[4]);
+
+    for ($y = 0; $y < 7; $y++) {
+        for ($x = 0; $x < 7; $x++) {
+            $inside = $x >= $bounds[0] && $x <= $bounds[2] && $y >= $bounds[1] && $y <= $bounds[3];
+            expect($image->rgb($x, $y))->toBe($inside ? 0x000000 : 0xFFFFFF);
+        }
+    }
+})->with([
+    'reversed horizontal' => [[5, 3, -2, 3, 3], [0, 2, 5, 4]],
+    'reversed vertical' => [[3, 6, 3, -2, 2], [2, 0, 3, 6]],
+    'clipped thickness' => [[9, -1, -2, -1, 4], [0, 0, 6, 0]],
+    'single endpoint' => [[2, 2, 2, 2, 3], [2, 1, 2, 3]],
+]);
 
 test('raster shapes default to a solid fill when options are omitted', function (): void {
     $painter = resolve(RasterPainter::class);

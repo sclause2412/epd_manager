@@ -5,20 +5,24 @@ declare(strict_types=1);
 namespace App\Services\Epd2;
 
 use App\Services\Rendering\Colors\DisplayPalette;
+use App\Services\Rendering\DisplayBarcodeComposer;
 use App\Services\Rendering\DisplayImageScaler;
 use App\Support\ContentDimensionValidator;
 use App\Support\LogicalColors;
 use RuntimeException;
 
+/** @phpstan-import-type DisplayLayer from DisplayBarcodeComposer */
 final class DisplayRasterEncoder
 {
     public function __construct(
         private readonly DisplayImageScaler $scaler,
         private readonly Epd2Encoder $encoder,
+        private readonly DisplayBarcodeComposer $barcodes,
     ) {}
 
     /**
      * @param  list<string|null>  $planeColors
+     * @param  list<DisplayLayer>  $layers
      */
     public function encode(
         string $basePng,
@@ -29,8 +33,9 @@ final class DisplayRasterEncoder
         array $planeColors,
         bool $orderedDithering,
         int $version = 1,
+        array $layers = [],
     ): string {
-        ContentDimensionValidator::contentOrientedDisplayDimensions($displayWidth, $displayHeight, $rotation);
+        [$width, $height] = ContentDimensionValidator::contentOrientedDisplayDimensions($displayWidth, $displayHeight, $rotation);
         throw_unless(in_array($version, [1, 2], true), RuntimeException::class, 'Invalid EPD2 format version.');
         $count = count($planeColors);
         throw_if($count < 1 || $count > 255, RuntimeException::class, 'Invalid EPD2 color count.');
@@ -51,7 +56,10 @@ final class DisplayRasterEncoder
             }
         }
         $palette = new DisplayPalette($colors);
-        $image = $this->scaler->scale($basePng, $displayWidth, $displayHeight, $rotation, $background);
+        $image = $layers === []
+            ? $this->scaler->scale($basePng, $displayWidth, $displayHeight, $rotation, $background)
+            : $this->barcodes->compose($basePng, $width, $height, $layers, $colors, $orderedDithering);
+        $orderedDithering = $orderedDithering && $layers === [];
 
         return $this->encoder->encode(
             $image,

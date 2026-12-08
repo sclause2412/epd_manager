@@ -113,6 +113,23 @@ final class InterventionRasterPainter implements RasterPainter
         $major = max($dx, $dy);
         $minor = min($dx, $dy);
         $thickness = $major === 0 ? $width : max(1, (int) ($width * hypot($dx, $dy) / $major));
+        if ($minor === 0) {
+            $left = max(0, $horizontal ? $x1 : $x1 - intdiv($thickness, 2));
+            $top = max(0, $horizontal ? $y1 - intdiv($thickness, 2) : $y1);
+            $right = min($image->width() - 1, $horizontal ? $x2 : $x1 - intdiv($thickness, 2) + $thickness - 1);
+            $bottom = min($image->height() - 1, $horizontal ? $y1 - intdiv($thickness, 2) + $thickness - 1 : $y2);
+            if ($left <= $right && $top <= $bottom) {
+                if ($left === $right && $top === $bottom) {
+                    $canvas->drawPixel($left, $top, $color);
+                } else {
+                    $canvas->drawRectangle(function (RectangleFactory $rectangle) use ($left, $top, $right, $bottom, $color): void {
+                        $rectangle->at($left, $top)->size($right - $left, $bottom - $top)->background($color);
+                    });
+                }
+            }
+
+            return;
+        }
         $minorPosition = $horizontal ? $y1 : $x1;
         $minorStep = ($horizontal ? $y2 - $y1 : $x2 - $x1) >= 0 ? 1 : -1;
         $error = 2 * $minor - $major;
@@ -165,6 +182,13 @@ final class InterventionRasterPainter implements RasterPainter
                 'gradient_angle' => 0.0, 'gradient_center_x' => 50.0, 'gradient_center_y' => 50.0,
             ];
         }
+        if ($shape === 'rectangle' && $strokeWidth === 0 && $options['fill_type'] === 'solid') {
+            $this->image($image)->drawRectangle(function (RectangleFactory $rectangle) use ($image, $fill): void {
+                $rectangle->at(0, 0)->size($image->width() - 1, $image->height() - 1)->background($fill);
+            });
+
+            return;
+        }
         $this->styledShape($image, $shape, $fill, $stroke, $strokeWidth, $points, $options);
     }
 
@@ -178,14 +202,14 @@ final class InterventionRasterPainter implements RasterPainter
         $canvas->text($text, $x, $baseline - $capHeight, $font);
     }
 
-    public function bitmapText(string $text, string $color): RasterImage
+    public function bitmapText(string $text, string $color, int $font = 5, bool $transparent = false): RasterImage
     {
         throw_if($text === '', RuntimeException::class, 'Bitmap text must not be empty.');
-        // Match the legacy GD 5 bitmap font dimensions for example displays.
-        $image = $this->canvas(9 * strlen($text), 15, false);
-        $font = new Font(size: 5, color: LogicalColors::toHex($color));
-        $font->setAlignmentVertical(Alignment::TOP);
-        $this->image($image)->text($text, 0, 0, $font);
+        throw_if($font < 1 || $font > 5, RuntimeException::class, 'Select a supported bitmap font.');
+        $image = $this->canvas(imagefontwidth($font) * strlen($text), imagefontheight($font), $transparent);
+        $fontSettings = new Font(size: $font, color: LogicalColors::toHex($color));
+        $fontSettings->setAlignmentVertical(Alignment::TOP);
+        $this->image($image)->text($text, 0, 0, $fontSettings);
 
         return $image;
     }

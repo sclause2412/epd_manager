@@ -867,6 +867,30 @@ the exact reference HEX from the central logical color table.
     GD compatibility tests are mandatory; optional drivers may have
     their own compatibility tests when available.
 
+### Foreground priority and display snapshots
+
+-   Interactive platform work, especially saving and editor previews, takes
+    precedence over display rendering and other background computations.
+-   Never hold content database row locks while resolving external data,
+    rasterizing, reducing colors, or encoding transfers. Use short transactions
+    only to capture or publish state.
+-   Do not require separate webworker pools or server configuration changes
+    for display rendering.
+-   Keep the display HTTP protocol synchronous: a cache miss does not become
+    a queue-only request or introduce a new pending response.
+-   A display calculation freezes its effective content settings, resolved
+    data and layer snapshot at calculation start (stand X). Subsequent layout
+    or rendering-setting edits do not abort that calculation.
+-   Finish and serve X under its own immutable hash. Never overwrite newer
+    content metadata, a newer successful base render, or a newer variant with X.
+    New requests use the newer saved stand; scheduled content retains its
+    normal last-successful-base behavior.
+-   Completed response IDs, including late completions for older snapshots,
+    remain fetchable until normal inactivity expiry. A new base render changes
+    the variant identity rather than deleting previously issued transfers.
+    Deactivation and deletion still invalidate all variants immediately and
+    prohibit publication or delivery of in-flight results.
+
 ### Rendering stages
 
 Keep these concepts separate: 1. Resolve layout and data. 2. Render the
@@ -922,9 +946,9 @@ pipeline as a real display request.
     hash. Store byte-identical EPD2 bodies once and let content-specific
     display variants reference the shared file.
 -   If a new base render succeeds and its image, rotation or relevant
-    QR/barcode data and placement are different,
-    invalidate/delete all derived display variants and EPD files;
-    regenerate on demand.
+    QR/barcode data and placement differ, use its new shared hash for new
+    variants. Retain already issued immutable transfers and in-flight older
+    snapshot results until their normal inactivity expiry.
 -   If base rendering fails, retain the previous successful base
     rendering and all its derived variants.
 -   Implement the internal cache and hash rules independently of the
@@ -932,10 +956,10 @@ pipeline as a real display request.
 
 ### Derived cache lifecycle
 
--   When a successful new base render changes the shared content hash,
-    invalidate/delete all derived display variant references, regardless
-    of last use. Delete an EPD2 file only after no variants reference it.
--   Do this only after new base rendering succeeds.
+-   When a successful new base render changes the shared content hash, new
+    requests select variants by the new hash. Existing immutable variants
+    expire normally rather than being deleted on this change. Delete an
+    EPD2 file only after no variants reference it.
 -   On failed new base render, keep last-good base output and all
     derived variants.
 -   On content deactivation, delete derived display variants and EPD
@@ -1647,6 +1671,10 @@ Unknown display colors.
 -   Verify transparency and removal of embedded color-profile metadata.
 -   Verify last-good output is retained on failures.
 -   Verify 50 MB hard limit behavior.
+-   Verify layout writes and editor previews do not acquire rendering locks,
+    and expensive rendering/encoding runs outside content row transactions.
+-   Verify an edit from X to Y during display rendering lets X finish without
+    replacing Y's saved inputs or current base pointer; subsequent requests use Y.
 
 ### API acceptance tests
 
@@ -1663,6 +1691,8 @@ Unknown display colors.
     and reuse its result.
 -   Verify inactive content and invalid key responses comply with the
     HTTP interface and this project's requirements.
+-   Verify older issued response IDs still deliver their original bytes after
+    a new base render, until normal expiry or content deactivation/deletion.
 
 ### Security acceptance tests
 
