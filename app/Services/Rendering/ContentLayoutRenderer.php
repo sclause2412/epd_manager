@@ -2,8 +2,18 @@
 
 declare(strict_types=1);
 
-namespace App\Services\Epd2;
+namespace App\Services\Rendering;
 
+use App\Services\Elements\BarcodePattern;
+use App\Services\Elements\DateTimeFormats;
+use App\Services\Elements\QrCodeMatrix;
+use App\Services\Elements\QrCodePayload;
+use App\Services\Fonts\LucideFont;
+use App\Services\Fonts\ManagedFontCatalog;
+use App\Services\Images\ContentImages;
+use App\Services\Images\ExternalImages;
+use App\Services\Rendering\Raster\RasterImage;
+use App\Services\Rendering\Raster\RasterPainter;
 use App\Support\ContentDimensionValidator;
 use App\Support\LogicalColors;
 use Carbon\CarbonImmutable;

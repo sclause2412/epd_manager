@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace App\Services\Epd2;
+namespace App\Services\Rendering\Raster;
 
 use Intervention\Image\Format;
 use Intervention\Image\Geometry\Factories\RectangleFactory;

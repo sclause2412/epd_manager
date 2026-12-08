@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace App\Models;
 
-use App\Services\Epd2\DisplayVariantCache;
+use App\Services\Display\DisplayVariantCache;
 use Carbon\CarbonInterface;
 use Database\Factories\ContentFactory;
 use Illuminate\Database\Eloquent\Attributes\Fillable;
@@ -12,6 +12,7 @@ use Illuminate\Database\Eloquent\Concerns\HasUlids;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\Pivot;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
@@ -54,6 +55,9 @@ final class Content extends Model
     /** @use HasFactory<ContentFactory> */
     use HasFactory, HasUlids;
 
+    /** @var list<string> */
+    private array $displayVariantPaths = [];
+
     /**
      * @return BelongsToMany<User, $this, Pivot, 'pivot'>
      */
@@ -78,6 +82,14 @@ final class Content extends Model
         return $this->belongsToMany(DisplayApiKey::class, 'content_display_api_key');
     }
 
+    /**
+     * @return HasMany<DisplayVariant, $this>
+     */
+    public function displayVariants(): HasMany
+    {
+        return $this->hasMany(DisplayVariant::class);
+    }
+
     protected static function booted(): void
     {
         self::creating(function (Content $content): void {
@@ -95,7 +107,14 @@ final class Content extends Model
                 });
             }
         });
+        self::deleting(function (Content $content): void {
+            $paths = $content->displayVariants()->get(['path'])
+                ->map(static fn (DisplayVariant $variant): string => $variant->path)
+                ->all();
+            $content->displayVariantPaths = array_values($paths);
+        });
         self::deleted(function (Content $content): void {
+            DisplayVariantCache::removeUnreferencedFiles($content->displayVariantPaths);
             DB::afterCommit(function () use ($content): void {
                 report_unless(Storage::disk()->deleteDirectory('display-variants/'.$content->id), new RuntimeException('The content display variants could not be removed.'));
             });

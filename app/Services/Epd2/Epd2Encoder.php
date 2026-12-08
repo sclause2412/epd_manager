@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Services\Epd2;
 
+use App\Services\Rendering\Raster\RasterImage;
 use RuntimeException;
 
 final class Epd2Encoder

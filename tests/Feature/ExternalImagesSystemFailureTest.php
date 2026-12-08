@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace App\Services\Epd2;
+namespace App\Services\Images;
 
 use Illuminate\Support\Facades\Http;
 use PHPUnit\Framework\Attributes\RunInSeparateProcess;

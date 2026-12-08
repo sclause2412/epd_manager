@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Services\Epd2;
 
+use App\Services\Rendering\Raster\RasterPainter;
 use App\Support\LogicalColors;
 use RuntimeException;
 

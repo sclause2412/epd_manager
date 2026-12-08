@@ -2,8 +2,9 @@
 
 declare(strict_types=1);
 
-namespace App\Services\Epd2;
+namespace App\Services\Rendering\Raster;
 
+use App\Services\Fonts\LucideFont;
 use App\Support\LogicalColors;
 use Intervention\Image\Alignment;
 use Intervention\Image\Format;

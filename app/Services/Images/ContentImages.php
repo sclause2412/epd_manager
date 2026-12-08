@@ -2,8 +2,9 @@
 
 declare(strict_types=1);
 
-namespace App\Services\Epd2;
+namespace App\Services\Images;
 
+use App\Services\Rendering\Raster\RasterPainter;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use RuntimeException;

@@ -3,7 +3,7 @@
 declare(strict_types=1);
 
 use App\Services\Epd2\DisplayRasterEncoder;
-use App\Services\Epd2\RasterPainter;
+use App\Services\Rendering\Raster\RasterPainter;
 
 test('display raster encoding preserves rotation and leaves unknown color planes empty', function (): void {
     $painter = resolve(RasterPainter::class);

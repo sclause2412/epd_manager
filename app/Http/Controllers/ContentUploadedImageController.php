@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace App\Http\Controllers;
 
 use App\Models\Content;
-use App\Services\Epd2\ContentImages;
+use App\Services\Images\ContentImages;
 use Illuminate\Http\Response;
 use Illuminate\Support\Facades\Gate;
 use RuntimeException;

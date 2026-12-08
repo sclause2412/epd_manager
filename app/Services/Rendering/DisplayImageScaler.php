@@ -2,8 +2,10 @@
 
 declare(strict_types=1);
 
-namespace App\Services\Epd2;
+namespace App\Services\Rendering;
 
+use App\Services\Rendering\Raster\RasterImage;
+use App\Services\Rendering\Raster\RasterPainter;
 use App\Support\ContentDimensionValidator;
 use App\Support\LogicalColors;
 

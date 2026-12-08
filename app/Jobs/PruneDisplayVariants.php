@@ -6,7 +6,7 @@ namespace App\Jobs;
 
 use App\Models\Content;
 use App\Models\DisplayVariant;
-use App\Services\Epd2\DisplayVariantCache;
+use App\Services\Display\DisplayVariantCache;
 use Illuminate\Contracts\Queue\ShouldBeUnique;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;

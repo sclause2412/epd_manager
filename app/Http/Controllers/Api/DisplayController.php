@@ -12,11 +12,12 @@ use App\Jobs\RenderDisplayVariant;
 use App\Models\Content;
 // use App\Models\DisplayApiKey;
 use App\Models\DisplayVariant;
-use App\Services\Epd2\BaseRenderProblems;
-use App\Services\Epd2\DisplayVariantCache;
+use App\Services\Display\DisplayVariantCache;
+use App\Services\Rendering\BaseRenderProblems;
 use App\Support\ContentDimensionValidator;
 use App\Support\LogicalColors;
 use Illuminate\Contracts\Cache\LockTimeoutException;
+use Illuminate\Database\Eloquent\Builder;
 // use Illuminate\Contracts\Database\Query\Builder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -144,7 +145,9 @@ final class DisplayController extends Controller
         if ($responseId === null || ! preg_match('/^[a-f0-9]{64}$/', $responseId)) {
             return $this->jsonError('Not Found', 404);
         }
-        $variant = DisplayVariant::query()->where('response_id', $responseId)->first();
+        $variant = DisplayVariant::query()->where('response_id', $responseId)
+            ->whereHas('content', fn (Builder $query) => $query->where('active', true))
+            ->first();
         if ($variant === null) {
             return $this->jsonError('Not Found', 404);
         }

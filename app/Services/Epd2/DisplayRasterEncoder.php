@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace App\Services\Epd2;
 
+use App\Services\Rendering\Colors\DisplayPalette;
+use App\Services\Rendering\DisplayImageScaler;
 use App\Support\ContentDimensionValidator;
 use App\Support\LogicalColors;
 use RuntimeException;

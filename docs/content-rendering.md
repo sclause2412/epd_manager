@@ -13,6 +13,12 @@ Image and GD. GD with FreeType is required. Managed fonts under
 `resources/fonts/` include Lato, Tinos, and Cousine, with regular, bold,
 italic, and bold-italic variants and their SIL Open Font Licenses.
 
+The services are grouped by responsibility: `app/Services/Elements` contains
+element-specific helpers; `Fonts` manages font resources; `Images` handles
+uploaded and external images; `Rendering` contains the rendering pipeline,
+including raster and color services; `Display` manages cached display
+variants; and `Epd2` contains EPD2 encoding and processing.
+
 On the content detail page, assigned editors and administrators can manually
 render the saved layout at its logical base resolution. The last successful
 PNG and its shared content hash are stored privately; a failure leaves that

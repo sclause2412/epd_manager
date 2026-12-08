@@ -84,10 +84,11 @@ big-endian payload length and a payload decoded to
 `ceil(width * height / 8)` plane bytes. V2 supports literal, repeat, copy,
 and zero-run blocks and must not be decoded using the V1 size formula.
 
-The `hash` is SHA-256 of the entire EPD2 body. `response_id` identifies a
-specific configuration and image version; it is not the image hash. When a
-new base render invalidates an old version, its response ID returns `404`
-rather than delivering a different body.
+Both `hash` and `response_id` are SHA-256 of the entire EPD2 body, including
+its header. Byte-identical EPD2 bodies have the same response ID and share one
+stored file, even when requested by different contents. A changed body gets a
+new response ID; when a new base render invalidates the old body, its response
+ID returns `404` rather than delivering different bytes.
 
 Display variants are rendered on demand and shared when all effective inputs
 match. Requests for the same missing variant wait up to 30 seconds; a timeout

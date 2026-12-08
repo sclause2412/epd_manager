@@ -141,9 +141,9 @@ flowchart TD
     KEY["Determine variant identity"]
     HIT{"Valid variant cached?"}
     GENERATE[["Generate or wait under a lock:<br/>output pipeline in diagram 6"]]
-    META["Return hash, response_id and metadata;<br/>update cache access timestamp"]
+    META["Return body hash as hash and response_id;<br/>update cache access timestamp"]
     IMAGE{"Display needs image?"}
-    BODY["Serve cached EPD2 by response_id;<br/>304 if If-None-Match matches"]
+    BODY["Serve cached EPD2 by body-hash response_id;<br/>304 if If-None-Match matches"]
     STOP(["End"])
 
     START --> KEY --> HIT
@@ -157,7 +157,9 @@ flowchart TD
 
 Variant identity includes content hash, dimensions, rotation, palette, scaling,
 dithering and output format. Identical effective inputs share one variant
-across displays.
+across displays. Byte-identical EPD2 bodies are also stored once and referenced
+by their body hash, including when different content records produce the same
+bytes.
 
 Only one request generates a missing variant; concurrent requests wait and
 reuse its result. A wait exceeding 30 seconds returns a temporary error without
@@ -173,7 +175,7 @@ flowchart TD
     PALETTE["Composite transparency;<br/>reduce palette and apply dithering"]
     QR["Insert QR/barcodes<br/>at display resolution · TODO"]
     ENCODE["Rotate during EPD2 encoding;<br/>generate header and color planes"]
-    STORE["Cache EPD2 file and metadata;<br/>compute API image hash"]
+    STORE["Store EPD2 once by body hash;<br/>use hash as response_id"]
     RETURN(["Return cached variant to 5"])
 
     START --> SCALE --> PALETTE --> QR --> ENCODE --> STORE --> RETURN

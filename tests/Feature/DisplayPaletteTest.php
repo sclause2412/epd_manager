@@ -2,8 +2,8 @@
 
 declare(strict_types=1);
 
-use App\Services\Epd2\DisplayPalette;
-use App\Services\Epd2\PerceptualColor;
+use App\Services\Rendering\Colors\DisplayPalette;
+use App\Services\Rendering\Colors\PerceptualColor;
 
 test('CIEDE2000 matches independent reference values', function (array $first, array $second, float $expected): void {
     expect(PerceptualColor::deltaE2000($first, $second))->toEqualWithDelta($expected, 0.00005);

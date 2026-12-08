@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace App\Services\Epd2;
+namespace App\Services\Elements;
 
 use Carbon\CarbonImmutable;
 use RuntimeException;

@@ -2,15 +2,15 @@
 
 declare(strict_types=1);
 
-use App\Services\Epd2\BarcodePattern;
-use App\Services\Epd2\ContentImages;
-use App\Services\Epd2\ContentLayoutRenderer;
-use App\Services\Epd2\InterventionRasterPainter;
-use App\Services\Epd2\LucideFont;
-use App\Services\Epd2\QrCodeMatrix;
-use App\Services\Epd2\QrCodePayload;
-use App\Services\Epd2\RasterImage;
-use App\Services\Epd2\RasterPainter;
+use App\Services\Elements\BarcodePattern;
+use App\Services\Elements\QrCodeMatrix;
+use App\Services\Elements\QrCodePayload;
+use App\Services\Fonts\LucideFont;
+use App\Services\Images\ContentImages;
+use App\Services\Rendering\ContentLayoutRenderer;
+use App\Services\Rendering\Raster\InterventionRasterPainter;
+use App\Services\Rendering\Raster\RasterImage;
+use App\Services\Rendering\Raster\RasterPainter;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;

@@ -3,8 +3,8 @@
 declare(strict_types=1);
 
 use App\Services\Epd2\Epd2Encoder;
-use App\Services\Epd2\RasterImage;
-use App\Services\Epd2\RasterPainter;
+use App\Services\Rendering\Raster\RasterImage;
+use App\Services\Rendering\Raster\RasterPainter;
 
 function epd2RasterImage(int $width, int $height): RasterImage
 {

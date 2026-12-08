@@ -2,15 +2,15 @@
 
 use App\Models\Content;
 use App\Models\User;
-use App\Services\Epd2\BarcodePattern;
-use App\Services\Epd2\ContentImages;
-use App\Services\Epd2\ContentLayoutRenderer;
-use App\Services\Epd2\DateTimeFormats;
-use App\Services\Epd2\LucideFont;
-use App\Services\Epd2\ManagedFontCatalog;
-use App\Services\Epd2\PreviewImageStore;
-use App\Services\Epd2\QrCodeMatrix;
-use App\Services\Epd2\QrCodePayload;
+use App\Services\Elements\BarcodePattern;
+use App\Services\Elements\DateTimeFormats;
+use App\Services\Elements\QrCodeMatrix;
+use App\Services\Elements\QrCodePayload;
+use App\Services\Fonts\LucideFont;
+use App\Services\Fonts\ManagedFontCatalog;
+use App\Services\Images\ContentImages;
+use App\Services\Rendering\ContentLayoutRenderer;
+use App\Services\Rendering\PreviewImageStore;
 use App\Support\LogicalColors;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;

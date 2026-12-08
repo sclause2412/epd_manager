@@ -2,18 +2,22 @@
 
 declare(strict_types=1);
 
-namespace App\Services\Epd2;
+namespace App\Services\Display;
 
 use App\Exceptions\DisplayDimensionsIncompatible;
 use App\Exceptions\DisplayRenderSizeExceeded;
 use App\Models\Content;
 use App\Models\DisplayVariant;
+use App\Services\Epd2\DisplayRasterEncoder;
+use App\Services\Epd2\Epd2Encoder;
+use App\Services\Epd2\ImageProcessor;
+use App\Services\Rendering\BaseContentRenderer;
 use App\Support\ContentDimensionValidator;
+use Illuminate\Contracts\Cache\Lock;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
-use Illuminate\Support\Str;
 use RuntimeException;
 use Throwable;
 
@@ -37,21 +41,33 @@ final class DisplayVariantCache
 
     public static function invalidate(string $contentId): void
     {
-        $variants = DisplayVariant::query()->where('content_id', $contentId)->get();
+        $paths = DisplayVariant::query()->where('content_id', $contentId)->get(['path'])
+            ->map(static fn (DisplayVariant $variant): string => $variant->path)
+            ->all();
         DisplayVariant::query()->where('content_id', $contentId)->delete();
-        DB::afterCommit(function () use ($variants): void {
-            foreach ($variants as $variant) {
-                report_unless(Storage::disk()->delete($variant->path), new RuntimeException('An invalidated display variant could not be removed.'));
-            }
-        });
+        self::removeUnreferencedFiles(array_values($paths));
     }
 
     public static function remove(DisplayVariant $variant): void
     {
         $path = $variant->path;
         $variant->delete();
-        DB::afterCommit(function () use ($path): void {
-            report_unless(Storage::disk()->delete($path), new RuntimeException('An expired display variant could not be removed.'));
+        self::removeUnreferencedFiles([$path]);
+    }
+
+    /**
+     * @param  list<string>  $paths
+     */
+    public static function removeUnreferencedFiles(array $paths): void
+    {
+        DB::afterCommit(function () use ($paths): void {
+            foreach (array_unique($paths) as $path) {
+                if (DisplayVariant::query()->where('path', $path)->exists()) {
+                    continue;
+                }
+
+                report_unless(Storage::disk()->delete($path), new RuntimeException('An unreferenced display variant could not be removed.'));
+            }
         });
     }
 
@@ -79,8 +95,11 @@ final class DisplayVariantCache
                 $this->checkedBase = true;
             }
             $publishedPath = null;
+            /** @var Lock|null $bodyLock */
+            $bodyLock = null;
+            $bodyLockAcquired = false;
             try {
-                return DB::transaction(function () use ($content, $width, $height, $names, $colors, $version, &$publishedPath): DisplayVariant {
+                return DB::transaction(function () use ($content, $width, $height, $names, $colors, $version, &$publishedPath, &$bodyLock, &$bodyLockAcquired): DisplayVariant {
                     $content = Content::query()->lockForUpdate()->findOrFail($content->id);
                     throw_unless($content->active, RuntimeException::class, 'The content is inactive.');
                     throw_unless(ContentDimensionValidator::isCompatible(
@@ -99,7 +118,19 @@ final class DisplayVariantCache
                     $variant = DisplayVariant::query()->find($key);
                     if ($variant !== null && Storage::disk()->exists($variant->path)) {
                         try {
-                            $this->body($variant);
+                            $binary = $this->body($variant);
+                            $bodyLock = Cache::lock('display-variant-body:'.$variant->body_hash, 3600);
+                            $bodyLock->block(30);
+                            $bodyLockAcquired = true;
+                            $publishedPath = $this->storeBody($variant->body_hash, $binary);
+                            if ($variant->path !== $publishedPath) {
+                                $oldPath = $variant->path;
+                                $variant->path = $publishedPath;
+                                self::removeUnreferencedFiles([$oldPath]);
+                            }
+                            if ($variant->response_id !== $variant->body_hash) {
+                                $variant->response_id = $variant->body_hash;
+                            }
                             $variant->last_accessed_at = now();
                             $variant->save();
 
@@ -117,13 +148,15 @@ final class DisplayVariantCache
                     throw_unless(is_string($png), RuntimeException::class, 'The base rendering could not be read.');
                     $binary = $this->encoder->encode($png, $width, $height, $content->rotation, '#FFFFFF', $colors, $content->dithering === 'ordered', $version);
                     $hash = hash('sha256', $binary);
-                    $publishedPath = 'display-variants/'.$content->id.'/'.Str::uuid().'.epd';
-                    throw_unless(Storage::disk()->put($publishedPath, $binary), RuntimeException::class, 'The display variant could not be stored.');
+                    $bodyLock = Cache::lock('display-variant-body:'.$hash, 3600);
+                    $bodyLock->block(30);
+                    $bodyLockAcquired = true;
+                    $publishedPath = $this->storeBody($hash, $binary);
 
                     return DisplayVariant::query()->create([
                         'id' => $key,
                         'content_id' => $content->id,
-                        'response_id' => hash('sha256', $key.':'.$hash),
+                        'response_id' => $hash,
                         'body_hash' => $hash,
                         'path' => $publishedPath,
                         'width' => $width,
@@ -135,9 +168,13 @@ final class DisplayVariantCache
                 });
             } catch (Throwable $exception) {
                 if ($publishedPath !== null) {
-                    report_unless(Storage::disk()->delete($publishedPath), new RuntimeException('The unpublished display variant could not be removed.'));
+                    self::removeUnreferencedFiles([$publishedPath]);
                 }
                 throw $exception;
+            } finally {
+                if ($bodyLockAcquired) {
+                    $bodyLock?->release();
+                }
             }
         });
         throw_unless($result instanceof DisplayVariant, RuntimeException::class, 'The display variant could not be generated.');
@@ -157,5 +194,17 @@ final class DisplayVariantCache
             && hash_equals($variant->body_hash, hash('sha256', $binary)), RuntimeException::class, 'The cached display variant is missing or corrupt.');
 
         return $binary;
+    }
+
+    private function storeBody(string $hash, string $binary): string
+    {
+        $path = 'display-variants/'.$hash.'.epd';
+        $disk = Storage::disk();
+        $existing = $disk->exists($path) ? $disk->get($path) : null;
+        if (! is_string($existing) || ! hash_equals($hash, hash('sha256', $existing))) {
+            throw_unless($disk->put($path, $binary), RuntimeException::class, 'The display variant could not be stored.');
+        }
+
+        return $path;
     }
 }

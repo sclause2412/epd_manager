@@ -12,11 +12,11 @@ use App\Models\DisplayApiKey;
 use App\Models\DisplayVariant;
 use App\Models\User;
 use App\Notifications\BaseRenderingFailed;
-use App\Services\Epd2\BaseContentRenderer;
-use App\Services\Epd2\BaseRenderProblems;
-use App\Services\Epd2\DisplayVariantCache;
-use App\Services\Epd2\RasterImage;
-use App\Services\Epd2\RasterPainter;
+use App\Services\Display\DisplayVariantCache;
+use App\Services\Rendering\BaseContentRenderer;
+use App\Services\Rendering\BaseRenderProblems;
+use App\Services\Rendering\Raster\RasterImage;
+use App\Services\Rendering\Raster\RasterPainter;
 use App\Support\RenderingQueuePolicy;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Cache;
@@ -74,7 +74,7 @@ test('a corrupt cached image is rejected and regenerated on the next metadata re
     expect($regenerated['hash'])->toBe($metadata['hash'])
         ->and(hash('sha256', $image->getContent()))->toBe($metadata['hash'])
         ->and(DisplayVariant::query()->count())->toBe(1);
-    Storage::disk('local')->assertMissing($path);
+    Storage::disk('local')->assertExists($path);
 });
 
 test('new base output changes the image hash and response ID', function (): void {
@@ -88,10 +88,77 @@ test('new base output changes the image hash and response ID', function (): void
 
     $second = $this->withHeader('X-API-Key', '00000000000000000000000000000000')->postJson('/api/display/current', $parameters)->assertOk()->json();
 
-    expect($second['response_id'])->not->toBe($first['response_id']);
+    expect($first['response_id'])->toBe($first['hash'])
+        ->and($second['response_id'])->toBe($second['hash'])
+        ->and($second['response_id'])->not->toBe($first['response_id']);
     expect($second['hash'])->not->toBe($first['hash']);
     expect(DisplayVariant::query()->count())->toBe(1);
     $this->withHeader('X-API-Key', '00000000000000000000000000000000')->postJson('/api/display/image', ['RESPONSE_ID' => $first['response_id']])->assertNotFound();
+});
+
+test('identical EPD2 bodies are stored once and kept while another content references them', function (): void {
+    Storage::fake('local');
+    $firstContent = managedDisplayContent();
+    $secondContent = managedDisplayContent();
+    $parameters = ['WIDTH' => 10, 'HEIGHT' => 10, 'COLORS' => 'black|red'];
+
+    $first = $this->withHeader('X-API-Key', '00000000000000000000000000000000')->postJson('/api/display/current', [
+        ...$parameters, 'CONTENT_ID' => $firstContent->content_id,
+    ])->assertOk()->json();
+    $second = $this->withHeader('X-API-Key', '00000000000000000000000000000000')->postJson('/api/display/current', [
+        ...$parameters, 'CONTENT_ID' => $secondContent->content_id,
+    ])->assertOk()->json();
+    $variants = DisplayVariant::query()->where('response_id', $first['response_id'])->get();
+
+    expect($first['response_id'])->toBe($first['hash'])
+        ->and($second['response_id'])->toBe($first['response_id'])
+        ->and($variants)->toHaveCount(2)
+        ->and($variants->pluck('path')->unique())->toHaveCount(1)
+        ->and(Storage::disk('local')->files('display-variants'))->toHaveCount(1);
+
+    $firstContent->update(['active' => false]);
+
+    $this->withHeader('X-API-Key', '00000000000000000000000000000000')
+        ->post('/api/display/image', ['RESPONSE_ID' => $second['response_id']])
+        ->assertOk();
+    Storage::disk('local')->assertExists($variants->first()->path);
+});
+
+test('legacy variants move to body-hash paths when reused', function (): void {
+    Storage::fake('local');
+    $content = managedDisplayContent();
+    $parameters = ['CONTENT_ID' => $content->content_id, 'WIDTH' => 10, 'HEIGHT' => 10, 'COLORS' => 'black'];
+    $metadata = $this->withHeader('X-API-Key', '00000000000000000000000000000000')
+        ->postJson('/api/display/current', $parameters)->assertOk()->json();
+    $variant = DisplayVariant::query()->sole();
+    $oldPath = 'display-variants/legacy-'.$variant->body_hash.'.epd';
+    Storage::disk('local')->move($variant->path, $oldPath);
+    $variant->path = $oldPath;
+    $variant->response_id = hash('sha256', 'legacy-response-id');
+    $variant->save();
+
+    $this->withHeader('X-API-Key', '00000000000000000000000000000000')
+        ->postJson('/api/display/current', $parameters)->assertOk();
+
+    $updatedVariant = DisplayVariant::query()->sole();
+    expect($updatedVariant->path)->toBe('display-variants/'.$metadata['hash'].'.epd')
+        ->and($updatedVariant->response_id)->toBe($metadata['hash']);
+    Storage::disk('local')->assertExists($updatedVariant->path);
+    Storage::disk('local')->assertMissing($oldPath);
+});
+
+test('unreferenced EPD2 files are removed when variant persistence fails', function (): void {
+    Storage::fake('local');
+    $content = managedDisplayContent();
+    DisplayVariant::creating(static function (): never {
+        throw new RuntimeException('Variant persistence failed.');
+    });
+
+    expect(fn () => resolve(DisplayVariantCache::class)->generate($content, 10, 10, ['black'], ['#000000']))
+        ->toThrow(RuntimeException::class, 'Variant persistence failed.');
+
+    expect(DisplayVariant::query()->count())->toBe(0);
+    expect(Storage::disk('local')->files('display-variants'))->toBe([]);
 });
 
 test('invalid keys and inactive content cannot fetch metadata or an existing image', function (): void {
@@ -141,8 +208,9 @@ test('a missing cached variant file is regenerated on the next metadata request'
 
     $updatedVariant = DisplayVariant::query()->sole();
     expect($regenerated['hash'])->toBe($metadata['hash'])
-        ->and($updatedVariant->path)->not->toBe($variant->path)
+        ->and($updatedVariant->path)->toBe($variant->path)
         ->and(DisplayVariant::query()->count())->toBe(1);
+    Storage::disk('local')->assertExists($updatedVariant->path);
 });
 
 test('variant pruning skips a content record deleted after the stale variant was loaded', function (): void {
@@ -204,7 +272,7 @@ test('a concurrent request times out within 30 seconds without releasing the gen
     }
 });
 
-test('unknown colors retain an empty plane and distinct response identifiers', function (): void {
+test('unknown colors with identical output share a response identifier', function (): void {
     Storage::fake('local');
     Log::spy();
     $content = managedDisplayContent();
@@ -216,7 +284,8 @@ test('unknown colors retain an empty plane and distinct response identifiers', f
     $second = $this->withHeader('X-API-Key', '00000000000000000000000000000000')->postJson('/api/display/current', $parameters)->assertOk()->json();
 
     expect(substr($image->getContent(), 18))->toBe(str_repeat("\0", 13));
-    expect($second['response_id'])->not->toBe($first['response_id']);
+    expect($second['hash'])->toBe($first['hash'])
+        ->and($second['response_id'])->toBe($first['response_id']);
     Log::shouldHaveReceived('warning')->twice();
 });
 
@@ -487,6 +556,7 @@ test('scheduled content serves the last base render until a new base render succ
     $updated = $this->withHeader('X-API-Key', '00000000000000000000000000000000')->postJson('/api/display/current', $parameters)->assertOk()->json();
 
     expect($updated['response_id'])->not->toBe($first['response_id']);
+    expect($updated['response_id'])->toBe($updated['hash']);
     expect($updated['hash'])->not->toBe($first['hash']);
     $this->withHeader('X-API-Key', '00000000000000000000000000000000')->postJson('/api/display/image', ['RESPONSE_ID' => $first['response_id']])->assertNotFound();
 });

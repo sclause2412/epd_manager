@@ -1,8 +1,8 @@
 <?php
 
 use App\Models\Content;
-use App\Services\Epd2\ContentLayoutRenderer;
-use App\Services\Epd2\PreviewImageStore;
+use App\Services\Rendering\ContentLayoutRenderer;
+use App\Services\Rendering\PreviewImageStore;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Gate;
 use Livewire\Attributes\Locked;

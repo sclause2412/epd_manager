@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace App\Services\Epd2;
+namespace App\Services\Rendering;
 
 use Illuminate\Support\Facades\Cache;
 use RuntimeException;

@@ -918,6 +918,9 @@ pipeline as a real display request.
 -   The API image hash is SHA-256 of the complete EPD2 transfer body,
     including its header, as required by the display protocol. Different
     display variants can therefore have different API image hashes.
+-   `response_id` is the same SHA-256 body hash returned as the API image
+    hash. Store byte-identical EPD2 bodies once and let content-specific
+    display variants reference the shared file.
 -   If a new base render succeeds and its image, rotation or relevant
     QR/barcode data and placement are different,
     invalidate/delete all derived display variants and EPD files;
@@ -930,8 +933,8 @@ pipeline as a real display request.
 ### Derived cache lifecycle
 
 -   When a successful new base render changes the shared content hash,
-    invalidate/delete all derived display variants and EPD files,
-    regardless of last use.
+    invalidate/delete all derived display variant references, regardless
+    of last use. Delete an EPD2 file only after no variants reference it.
 -   Do this only after new base rendering succeeds.
 -   On failed new base render, keep last-good base output and all
     derived variants.

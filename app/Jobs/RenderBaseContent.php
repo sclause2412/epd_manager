@@ -6,8 +6,8 @@ namespace App\Jobs;
 
 use App\Exceptions\BaseRenderSizeExceeded;
 use App\Models\Content;
-use App\Services\Epd2\BaseContentRenderer;
-use App\Services\Epd2\BaseRenderProblems;
+use App\Services\Rendering\BaseContentRenderer;
+use App\Services\Rendering\BaseRenderProblems;
 use App\Support\RenderingQueuePolicy;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;

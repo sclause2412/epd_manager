@@ -2,9 +2,9 @@
 
 declare(strict_types=1);
 
-use App\Services\Epd2\ContentLayoutRenderer;
 use App\Services\Epd2\ImageProcessor;
-use App\Services\Epd2\RasterPainter;
+use App\Services\Rendering\ContentLayoutRenderer;
+use App\Services\Rendering\Raster\RasterPainter;
 use App\Support\LogicalColors;
 use Illuminate\Support\Facades\File;
 use Intervention\Image\Format;

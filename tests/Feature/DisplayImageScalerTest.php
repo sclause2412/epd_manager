@@ -2,8 +2,8 @@
 
 declare(strict_types=1);
 
-use App\Services\Epd2\DisplayImageScaler;
-use App\Services\Epd2\RasterPainter;
+use App\Services\Rendering\DisplayImageScaler;
+use App\Services\Rendering\Raster\RasterPainter;
 
 test('a base image is proportionally scaled and centered on the display background', function (): void {
     $painter = resolve(RasterPainter::class);

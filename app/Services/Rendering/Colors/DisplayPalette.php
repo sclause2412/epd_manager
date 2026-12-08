@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace App\Services\Epd2;
+namespace App\Services\Rendering\Colors;
 
 use App\Support\LogicalColors;
 use InvalidArgumentException;

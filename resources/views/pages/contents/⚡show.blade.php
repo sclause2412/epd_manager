@@ -3,7 +3,7 @@
 use App\Jobs\RenderBaseContent;
 use App\Models\Content;
 use App\Models\User;
-use App\Services\Epd2\ContentImages;
+use App\Services\Images\ContentImages;
 use App\Support\ContentDimensionValidator;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;

@@ -2,10 +2,15 @@
 
 declare(strict_types=1);
 
-namespace App\Services\Epd2;
+namespace App\Services\Rendering;
 
 use App\Exceptions\BaseRenderSizeExceeded;
 use App\Models\Content;
+use App\Services\Display\DisplayVariantCache;
+use App\Services\Elements\BarcodePattern;
+use App\Services\Elements\QrCodePayload;
+use App\Services\Rendering\Raster\RasterImage;
+use App\Services\Rendering\Raster\RasterPainter;
 use App\Support\LogicalColors;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
