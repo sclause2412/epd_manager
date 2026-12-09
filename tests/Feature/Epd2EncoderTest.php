@@ -33,6 +33,11 @@ function epd2RasterImage(int $width, int $height): RasterImage
             return 0;
         }
 
+        public function opacity(int $x, int $y): float
+        {
+            return 1.0;
+        }
+
         public function resizeNearest(int $width, int $height): void {}
 
         public function resize(int $width, int $height): void {}

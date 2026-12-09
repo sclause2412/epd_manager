@@ -332,6 +332,30 @@ test('content editor previews and saves form-based elements', function (): void 
         ->and($content->layout['elements'][0]['x'])->toBe(24);
 });
 
+test('element dithering and image palette settings have defaults, validate, and persist', function (): void {
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    $content->users()->attach($user);
+
+    $editor = Livewire::actingAs($user)->test('pages::contents.editor', ['content' => $content])
+        ->call('addElement')
+        ->assertSet('elements.0.settings.dithering', 'none')
+        ->call('changeElementType', 0, 'image')
+        ->assertSet('elements.0.settings.dithering', 'blue-noise')
+        ->assertSet('elements.0.settings.palette_mode', 'all')
+        ->set('elements.0.settings.palette_mode', 'single')
+        ->call('setImagePaletteColor', 0, 'red')
+        ->set('elements.0.settings.dithering', 'invalid')
+        ->call('save')
+        ->assertHasErrors('elements.0.settings.dithering')
+        ->set('elements.0.settings.dithering', 'stucki')
+        ->call('save')
+        ->assertHasNoErrors();
+
+    expect($content->refresh()->layout['elements'][0]['settings'])
+        ->toMatchArray(['dithering' => 'stucki', 'palette_mode' => 'single', 'palette_color' => '#FF0000']);
+});
+
 test('content editor previews and saves QR code elements', function (): void {
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create(['layout' => ['elements' => []]]);

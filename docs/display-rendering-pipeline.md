@@ -133,7 +133,8 @@ successful base render and its QR/barcodes. It must not replace the code-free
 base image used by the display pipeline. The editor preview already includes
 codes; adding them to the overview preview is not yet implemented.
 Successful base renders also publish a private `.layers.json` companion
-containing transparent normal layers and barcode configuration. Display
+containing transparent element layers, per-element color policies and barcode
+configuration. Display
 variants use this snapshot, not a newer layout or freshly resolved external
 data. The companion is replaced and removed with its base render.
 
@@ -160,7 +161,7 @@ flowchart TD
 ```
 
 Variant identity includes content hash, dimensions, rotation, palette, scaling,
-dithering and output format. Identical effective inputs share one variant
+element dithering policies and output format. Identical effective inputs share one variant
 across displays. Byte-identical EPD2 bodies are also stored once and referenced
 by their body hash, including when different content records produce the same
 bytes.
@@ -187,6 +188,14 @@ flowchart TD
 
 ```
 
+Transparency is composited before palette reduction, using the visible
+element's dithering policy. Text, date/time and icons default to Off and retain
+an exactly available foreground color; shape outlines and lines always use
+the nearest color without dithering. Fills and images default to Blue Noise;
+other selectable methods are Off, Floyd–Steinberg, 4×4 Bayer, Atkinson,
+Jarvis and Stucki. Images may be limited to a chosen nearest display color plus
+the display background. The old content-wide setting is ignored.
+
 Barcodes use integer module sizes without interpolation or dithering.
 Their colors map to the display palette, and composition preserves the
 original element stacking order. Content rotation applies only during EPD2
@@ -206,8 +215,8 @@ dimensions and ordered logical colors, background first), then explicitly
 starts simulation. The same scaler, palette mapping/dithering and sharp
 QR/barcode composer used for EPD2 output produce the preview pixels. The
 simulation remains in content orientation; rotation is still an encoding step.
-For interleaved codes and normal layers, reduction/composition repeats in the
-saved layer order; the code-free reduction is shown separately for comparison.
+For interleaved codes and normal layers, composition preserves the saved layer
+order; the code-free reduction is shown separately for comparison.
 
 The original and base images share frozen resolved inputs from the saved layout
 or unsaved draft. These images, transparent layers/code configuration, and

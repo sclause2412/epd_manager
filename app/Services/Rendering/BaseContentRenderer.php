@@ -24,7 +24,7 @@ final class BaseContentRenderer
 {
     private const MAX_BYTES = 50 * 1024 * 1024;
 
-    private const CODE_COMPOSITION_VERSION = 'qr-code-composition-v1';
+    private const CODE_COMPOSITION_VERSION = 'element-dithering-v1';
 
     /** @var list<string> */
     private array $warnings = [];
@@ -93,7 +93,10 @@ final class BaseContentRenderer
                 $settings = is_array($element['settings'] ?? null) ? $element['settings'] : [];
                 if ($type === 'datetime') {
                     $element['type'] = 'text';
-                    $element['settings'] = ['text' => $this->renderer->dateTimeElementText($settings, $renderedAt, $content->language)];
+                    $element['settings'] = [
+                        'text' => $this->renderer->dateTimeElementText($settings, $renderedAt, $content->language),
+                        'dithering' => $settings['dithering'] ?? 'none',
+                    ];
                 } elseif ($type === 'image') {
                     $image = $this->renderer->resolveImage($settings, $content->id, $content->base_width, $content->base_height);
                     $resolvedImages[count($normalElements)] = $image;
@@ -229,35 +232,59 @@ final class BaseContentRenderer
      */
     private function displayLayers(array $order, array $elements, array $images, Content $content): array
     {
-        if (! array_any($order, static fn (int|array $entry): bool => is_array($entry))) {
-            return [];
-        }
         $layers = [];
-        $group = [];
-        $groupImages = [];
-        for ($index = 0; $index <= count($order); $index++) {
-            $entry = $order[$index] ?? null;
-            if (is_int($entry)) {
-                if (isset($images[$entry])) {
-                    $groupImages[count($group)] = $images[$entry];
-                }
-                $group[] = $elements[$entry];
-
-                continue;
-            }
-            if ($group !== []) {
-                $layers[] = ['type' => 'raster', 'png' => base64_encode($this->renderer->render(
-                    $group, $content->base_width, $content->base_height,
-                    language: $content->language, contentId: $content->id,
-                    resolvedImages: $groupImages, transparent: true,
-                ))];
-                $group = [];
-                $groupImages = [];
-            }
-            if ($entry !== null) {
+        foreach ($order as $entry) {
+            if (is_array($entry)) {
                 $codeType = $entry['type'] ?? null;
                 throw_unless(is_string($codeType) && in_array($codeType, ['barcode', 'qr'], true), RuntimeException::class, 'The saved display code layer is invalid.');
                 $layers[] = ['type' => $codeType, 'element' => $entry];
+
+                continue;
+            }
+            $element = $elements[$entry];
+            $type = $element['type'] ?? 'text';
+            throw_unless(is_string($type), RuntimeException::class, 'The display element type is invalid.');
+            $settings = is_array($element['settings'] ?? null) ? $element['settings'] : [];
+            $style = is_array($element['style'] ?? null) ? $element['style'] : [];
+            $line = $type === 'shape' && ($settings['shape'] ?? 'rectangle') === 'line';
+            $method = $settings['dithering'] ?? (in_array($type, ['text', 'icon'], true) ? 'none' : 'blue-noise');
+            $color = $line ? ($settings['stroke_color'] ?? '#000000') : ($style['color'] ?? '#000000');
+            $paletteMode = $type === 'image' ? ($settings['palette_mode'] ?? 'all') : 'all';
+            $paletteColor = $type === 'image' ? ($settings['palette_color'] ?? '#000000') : '#000000';
+            $strokeColor = $settings['stroke_color'] ?? '#000000';
+            $strokeWidth = $settings['stroke_width'] ?? 1;
+            throw_unless(is_string($method) && is_string($color) && is_string($paletteMode)
+                && is_string($paletteColor) && is_string($strokeColor) && is_numeric($strokeWidth),
+                RuntimeException::class, 'The display element color settings are invalid.');
+            $policy = [
+                'kind' => $line ? 'stroke' : $type,
+                'method' => $line ? 'none' : $method,
+                'color' => $color,
+                'palette_mode' => $paletteMode,
+                'palette_color' => $paletteColor,
+            ];
+            $fillElement = $element;
+            if ($type === 'shape' && ! $line) {
+                $fillElement['settings'] = array_merge($settings, ['stroke_width' => 0]);
+            }
+            $layers[] = ['type' => 'raster', 'png' => base64_encode($this->renderer->render(
+                [$fillElement], $content->base_width, $content->base_height,
+                language: $content->language, contentId: $content->id,
+                resolvedImages: isset($images[$entry]) ? [$images[$entry]] : [], transparent: true,
+            )), 'policy' => $policy];
+            if ($type === 'shape' && ! $line && (float) $strokeWidth > 0) {
+                $strokeElement = $element;
+                $strokeElement['settings'] = array_merge($settings, ['fill_type' => 'none']);
+                $layers[] = ['type' => 'raster', 'png' => base64_encode($this->renderer->render(
+                    [$strokeElement], $content->base_width, $content->base_height,
+                    language: $content->language, contentId: $content->id, transparent: true,
+                )), 'policy' => [
+                    'kind' => 'stroke',
+                    'method' => 'none',
+                    'color' => $strokeColor,
+                    'palette_mode' => 'all',
+                    'palette_color' => '#000000',
+                ]];
             }
         }
 
@@ -333,12 +360,12 @@ final class BaseContentRenderer
             hash_update($hash, $row);
         }
         hash_update($hash, json_encode(['rotation' => $rotation, 'codes' => $codes], JSON_THROW_ON_ERROR));
-        if ($layers !== []) {
-            hash_update($hash, json_encode(array_map(
-                static fn (array $layer): string => $layer['type'] === 'raster' ? $layer['png'] : 'barcode',
-                $layers,
-            ), JSON_THROW_ON_ERROR));
-        }
+        hash_update($hash, json_encode(array_map(
+            static fn (array $layer): array => $layer['type'] === 'raster'
+                ? ['type' => 'raster', 'png' => $layer['png'], 'policy' => $layer['policy'] ?? null]
+                : ['type' => $layer['type']],
+            $layers,
+        ), JSON_THROW_ON_ERROR));
 
         return hash_final($hash);
     }

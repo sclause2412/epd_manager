@@ -122,6 +122,20 @@ final class InterventionRasterImage implements RasterImage
         return (ord($bitmap[$offset + 2]) << 16) | (ord($bitmap[$offset + 1]) << 8) | ord($bitmap[$offset]);
     }
 
+    public function opacity(int $x, int $y): float
+    {
+        throw_if($x < 0 || $y < 0 || $x >= $this->width() || $y >= $this->height(), RuntimeException::class, 'Raster pixel coordinates are out of bounds.');
+        $native = $this->image->core()->native();
+        if ($native instanceof GdImage && imageistruecolor($native)) {
+            $pixel = imagecolorat($native, $x, $y);
+            throw_unless(is_int($pixel), RuntimeException::class, 'Could not read the raster alpha.');
+
+            return 1.0 - (($pixel >> 24) & 127) / 127;
+        }
+
+        return $this->image->colorAt($x, $y)->alpha()->normalized();
+    }
+
     public function resizeNearest(int $width, int $height): void
     {
         throw_if($width < 1 || $height < 1, RuntimeException::class, 'Invalid raster resize dimensions.');

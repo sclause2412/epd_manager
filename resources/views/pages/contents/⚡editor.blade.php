@@ -9,6 +9,7 @@ use App\Services\Elements\QrCodePayload;
 use App\Services\Fonts\LucideFont;
 use App\Services\Fonts\ManagedFontCatalog;
 use App\Services\Images\ContentImages;
+use App\Services\Rendering\Colors\ElementDither;
 use App\Services\Rendering\ContentLayoutRenderer;
 use App\Services\Rendering\PreviewImageStore;
 use App\Support\LogicalColors;
@@ -183,6 +184,16 @@ new #[Title('Content editor')] class extends Component
         abort_unless(is_array($this->elements[$index]['settings'] ?? null), 422);
 
         $this->elements[$index]['settings']['color'] = LogicalColors::REFERENCE_HEX[$color];
+    }
+
+    public function setImagePaletteColor(int $index, string $color): void
+    {
+        $this->authorizeEditor();
+        abort_unless(isset($this->elements[$index]) && $this->elements[$index]['type'] === 'image', 404);
+        abort_unless(array_key_exists($color, LogicalColors::REFERENCE_HEX), 422);
+        abort_unless(is_array($this->elements[$index]['settings'] ?? null), 422);
+
+        $this->elements[$index]['settings']['palette_color'] = LogicalColors::REFERENCE_HEX[$color];
     }
 
     public function addElement(): void
@@ -667,7 +678,7 @@ new #[Title('Content editor')] class extends Component
             'news' => ['source' => '', 'items' => 5],
             'weather' => ['location' => '', 'units' => 'metric'],
             'calendar' => ['source' => '', 'days' => 7],
-            'image' => ['source_type' => 'upload', 'asset' => '', 'url' => '', 'mode' => 'contain'],
+            'image' => ['source_type' => 'upload', 'asset' => '', 'url' => '', 'mode' => 'contain', 'palette_mode' => 'all', 'palette_color' => '#000000'],
             'shape' => [
                 'shape' => 'rectangle',
                 'fill_type' => 'solid',
@@ -691,6 +702,9 @@ new #[Title('Content editor')] class extends Component
 
         if (in_array($type, self::LOCALIZED_ELEMENT_TYPES, true)) {
             $settings['language'] = 'en';
+        }
+        if (in_array($type, ['text', 'datetime', 'icon', 'shape', 'image'], true)) {
+            $settings['dithering'] = in_array($type, ['text', 'datetime', 'icon'], true) ? 'none' : 'blue-noise';
         }
 
         return $settings;
@@ -796,6 +810,9 @@ new #[Title('Content editor')] class extends Component
             'elements.*.settings.source_type' => ['nullable', 'string', Rule::in(['upload', 'url'])],
             'elements.*.settings.url' => ['nullable', 'url:http,https', 'max:2048'],
             'elements.*.settings.mode' => ['nullable', 'string', Rule::in(['fill', 'contain', 'cover', 'none'])],
+            'elements.*.settings.dithering' => ['nullable', 'string', Rule::in(ElementDither::METHODS)],
+            'elements.*.settings.palette_mode' => ['nullable', 'string', Rule::in(['all', 'single'])],
+            'elements.*.settings.palette_color' => ['nullable', 'string', 'regex:/^#[0-9A-Fa-f]{6}$/'],
             'elements.*.settings.icon' => ['nullable', 'string', 'max:100'],
             'elements.*.settings.value' => ['nullable', 'string', 'max:2000'],
             'elements.*.settings.chart_type' => ['nullable', 'string', Rule::in(['bar', 'line', 'pie'])],
@@ -803,6 +820,13 @@ new #[Title('Content editor')] class extends Component
         ];
 
         foreach ($this->elements as $index => $element) {
+            if (in_array($element['type'] ?? null, ['text', 'datetime', 'icon', 'shape', 'image'], true)) {
+                $rules["elements.$index.settings.dithering"] = ['required', 'string', Rule::in(ElementDither::METHODS)];
+            }
+            if (($element['type'] ?? null) === 'image') {
+                $rules["elements.$index.settings.palette_mode"] = ['required', 'string', Rule::in(['all', 'single'])];
+                $rules["elements.$index.settings.palette_color"] = ['required', 'string', 'regex:/^#[0-9A-Fa-f]{6}$/'];
+            }
             if ($this->contentLanguage === 'individual' && in_array($element['type'] ?? null, self::LOCALIZED_ELEMENT_TYPES, true)) {
                 $rules["elements.$index.settings.language"] = ['required', 'string', Rule::in(['en', 'de'])];
             }
@@ -1193,6 +1217,24 @@ new #[Title('Content editor')] class extends Component
 
                     <hr class="my-4 border-zinc-200 dark:border-zinc-700" />
 
+                    @if (in_array($element['type'], ['text', 'datetime', 'icon', 'shape', 'image'], true) &&
+                            ($element['type'] !== 'shape' || ($element['settings']['shape'] ?? 'rectangle') !== 'line'))
+                        <div class="mb-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                            <flux:select wire:model="elements.{{ $index }}.settings.dithering"
+                                label="{{ $element['type'] === 'shape' ? __('Fill dithering') : __('Dithering') }}">
+                                <flux:select.option value="none">{{ __('Off') }}</flux:select.option>
+                                <flux:select.option value="blue-noise">{{ __('Blue Noise') }}</flux:select.option>
+                                <flux:select.option value="floyd-steinberg">{{ __('Floyd–Steinberg') }}
+                                </flux:select.option>
+                                <flux:select.option value="ordered">{{ __('4×4 Bayer') }}</flux:select.option>
+                                <flux:select.option value="atkinson">{{ __('Atkinson') }}</flux:select.option>
+                                <flux:select.option value="jarvis">{{ __('Jarvis') }}</flux:select.option>
+                                <flux:select.option value="stucki">{{ __('Stucki') }}</flux:select.option>
+                            </flux:select>
+                            <flux:error name="elements.{{ $index }}.settings.dithering" />
+                        </div>
+                    @endif
+
                     @if (in_array($element['type'], ['text', 'datetime', 'icon'], true))
                         @if ($element['type'] !== 'icon')
                             <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -1389,6 +1431,36 @@ new #[Title('Content editor')] class extends Component
                                 </div>
                             @elseif ($element['type'] === 'image')
                                 <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                                    <flux:select wire:model.live="elements.{{ $index }}.settings.palette_mode"
+                                        label="{{ __('Image colors') }}">
+                                        <flux:select.option value="all">{{ __('All display colors') }}
+                                        </flux:select.option>
+                                        <flux:select.option value="single">{{ __('One color and background') }}
+                                        </flux:select.option>
+                                    </flux:select>
+                                    @if (($element['settings']['palette_mode'] ?? 'all') === 'single')
+                                        <flux:field>
+                                            <flux:label>{{ __('Image color (HEX)') }}</flux:label>
+                                            <flux:input.group>
+                                                <flux:input
+                                                    wire:model="elements.{{ $index }}.settings.palette_color"
+                                                    placeholder="#000000" />
+                                                <flux:dropdown position="bottom" align="end">
+                                                    <flux:button type="button" variant="outline" icon="chevron-down"
+                                                        aria-label="{{ __('Choose logical color') }}" />
+                                                    <flux:menu>
+                                                        @foreach ($this->logicalColors() as $color => $label)
+                                                            <flux:menu.item as="button" type="button"
+                                                                wire:click="setImagePaletteColor({{ $index }}, '{{ $color }}')"
+                                                                data-editor-change="true">{{ $label }}
+                                                            </flux:menu.item>
+                                                        @endforeach
+                                                    </flux:menu>
+                                                </flux:dropdown>
+                                            </flux:input.group>
+                                            <flux:error name="elements.{{ $index }}.settings.palette_color" />
+                                        </flux:field>
+                                    @endif
                                     <flux:select wire:model.live="elements.{{ $index }}.settings.mode"
                                         label="{{ __('Image display mode') }}">
                                         <flux:select.option value="fill">{{ __('Fill') }}</flux:select.option>

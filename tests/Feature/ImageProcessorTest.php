@@ -74,6 +74,19 @@ test('nearest-neighbor resizing preserves pixels when shrinking or enlarging', f
     expect([$image->rgb(0, 0), $image->rgb(1, 0)])->toBe([0xFF0000, 0xFFFF00]);
 });
 
+test('raster opacity supports palette-based GD images', function (): void {
+    $image = resolve(RasterPainter::class)->canvas(2, 1, false);
+    expect($image)->toBeInstanceOf(InterventionRasterImage::class);
+    $native = $image->image()->core()->native();
+    expect($native)->toBeInstanceOf(GdImage::class);
+    imagetruecolortopalette($native, false, 256);
+    $transparent = imagecolorallocatealpha($native, 255, 0, 0, 127);
+    imagesetpixel($native, 1, 0, $transparent);
+
+    expect($image->opacity(0, 0))->toBe(1.0)
+        ->and($image->opacity(1, 0))->toBe(0.0);
+});
+
 test('raster lines handle reversed endpoints and logical colors reject invalid values', function (): void {
     $painter = resolve(RasterPainter::class);
     $image = $painter->canvas(5, 5, false);

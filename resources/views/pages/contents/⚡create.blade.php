@@ -48,7 +48,6 @@ new #[Title('New content')] class extends Component
                 'rotation' => 0,
                 'rendering_mode' => 'live',
                 'language' => 'en',
-                'dithering' => 'ordered',
                 'last_editor_id' => $user->id,
                 'last_editor_name' => $user->name,
                 'last_changed_at' => now(),

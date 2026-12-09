@@ -6,6 +6,8 @@ use App\Models\Content;
 use App\Models\DisplayProfile;
 use App\Models\User;
 use App\Services\Epd2\DisplayRasterEncoder;
+use App\Services\Images\ContentImages;
+use App\Services\Rendering\BaseContentRenderer;
 use App\Services\Rendering\PreviewImageStore;
 use App\Services\Rendering\Raster\RasterPainter;
 use Illuminate\Support\Facades\Cache;
@@ -60,6 +62,7 @@ test('draft simulation freezes the layout without acquiring render locks or publ
             ->set('elements.0.height', 4)
             ->set('elements.0.settings.fill_color', '#808080')
             ->set('elements.0.settings.stroke_width', 0)
+            ->set('elements.0.settings.dithering', 'ordered')
             ->call('openFinalView')
             ->assertHasNoErrors();
         $page = Livewire::test('pages::contents.preview', ['content' => $content]);
@@ -258,4 +261,165 @@ test('preview images cached before layer snapshots were introduced remain readab
 
     expect(resolve(PreviewImageStore::class)->get($content->id, $user->id, $token))->toBe($png)
         ->and(resolve(PreviewImageStore::class)->snapshot($content->id, $user->id, $token))->toBeNull();
+});
+
+test('corrupt cached preview image data is not returned', function (string $encoded): void {
+    $token = str_repeat('a', 64);
+    Cache::put('content-rendered-preview.'.$token, [
+        'content_id' => 'content', 'user_id' => 'user', 'png' => $encoded, 'layers' => '[]',
+    ], 60);
+    $store = resolve(PreviewImageStore::class);
+
+    expect($store->get('content', 'user', $token))->toBeNull()
+        ->and($store->snapshot('content', 'user', $token))->toBeNull();
+})->with(['invalid base64' => '%%%!', 'not a PNG' => 'dGVzdA==']);
+
+test('text and icons with available colors never introduce another foreground color', function (string $type, string $color, string $method): void {
+    $settings = match ($type) {
+        'text' => ['text' => 'Aa', 'dithering' => $method],
+        'datetime' => ['date_time_value' => 'date', 'date_time_format' => 'Y-m-d', 'dithering' => $method],
+        'icon' => ['icon' => 'house', 'dithering' => $method],
+    };
+    $content = Content::factory()->make([
+        'base_width' => 80, 'base_height' => 40,
+        'layout' => ['elements' => [[
+            'type' => $type, 'width' => 75, 'height' => 35, 'rotation' => 8,
+            'settings' => $settings, 'style' => ['color' => $color, 'font_size' => 24],
+        ]]],
+    ]);
+    $snapshot = resolve(BaseContentRenderer::class)->previewSnapshot($content);
+    $stages = resolve(DisplayRasterEncoder::class)->previewStages(
+        $snapshot->png, 160, 80, 0, ['#FFFFFF', '#000000', '#FF0000'], false, $snapshot->layers,
+    );
+    $image = resolve(RasterPainter::class)->readBinary($stages['composite']);
+    $colors = [];
+    for ($y = 0; $y < $image->height(); $y++) {
+        for ($x = 0; $x < $image->width(); $x++) {
+            $colors[$image->rgb($x, $y)] = true;
+        }
+    }
+
+    expect(array_keys($colors))->toContain(0xFFFFFF, (int) hexdec(substr($color, 1)))
+        ->and(array_diff(array_keys($colors), [0xFFFFFF, (int) hexdec(substr($color, 1))]))->toBeEmpty();
+})->with(['text', 'datetime', 'icon'])->with(['#000000', '#FF0000'])->with(['none', 'blue-noise']);
+
+test('image palette restriction uses the selected display color and background', function (string $mode, string $method, string $selected): void {
+    Storage::fake('local');
+    $content = Content::factory()->create(['base_width' => 12, 'base_height' => 12]);
+    $painter = resolve(RasterPainter::class);
+    $source = $painter->canvas(12, 12, false);
+    $painter->shape($source, 'rectangle', '#808080', '#808080', 0, []);
+    $path = resolve(ContentImages::class)->store($content->id, $source->png());
+    $content->layout = ['elements' => [[
+        'type' => 'image', 'width' => 12, 'height' => 12,
+        'settings' => ['asset' => $path, 'palette_mode' => $mode, 'palette_color' => $selected, 'dithering' => $method],
+    ]]];
+    $snapshot = resolve(BaseContentRenderer::class)->previewSnapshot($content);
+    $stages = resolve(DisplayRasterEncoder::class)->previewStages(
+        $snapshot->png, 12, 12, 0, ['#FFFFFF', '#000000', '#FF0000'], false, $snapshot->layers,
+    );
+    $image = $painter->readBinary($stages['composite']);
+    $colors = [];
+    for ($y = 0; $y < 12; $y++) {
+        for ($x = 0; $x < 12; $x++) {
+            $colors[$image->rgb($x, $y)] = true;
+        }
+    }
+
+    if ($mode === 'single' && $selected === '#FFFFFF') {
+        expect(array_keys($colors))->toBe([0xFFFFFF]);
+    } elseif ($mode === 'single') {
+        expect(array_keys($colors))->toContain(0xFF0000);
+        expect(array_diff(array_keys($colors), [0xFFFFFF, 0xFF0000]))->toBeEmpty();
+    } else {
+        expect(array_keys($colors))->toContain(0xFF0000);
+    }
+})->with(['all', 'single'])->with(['none', 'blue-noise', 'floyd-steinberg'])->with(['#F01010', '#FFFFFF']);
+
+test('shape outlines use one nearest color even when fill dithering is enabled', function (): void {
+    $content = Content::factory()->make([
+        'base_width' => 40, 'base_height' => 40,
+        'layout' => ['elements' => [[
+            'type' => 'shape', 'width' => 40, 'height' => 40, 'rotation' => 13,
+            'settings' => ['shape' => 'line', 'stroke_width' => 3, 'stroke_color' => '#303030', 'dithering' => 'blue-noise'],
+        ]]],
+    ]);
+    $snapshot = resolve(BaseContentRenderer::class)->previewSnapshot($content);
+    $stages = resolve(DisplayRasterEncoder::class)->previewStages(
+        $snapshot->png, 40, 40, 0, ['#FFFFFF', '#000000', '#FF0000'], false, $snapshot->layers,
+    );
+    $image = resolve(RasterPainter::class)->readBinary($stages['composite']);
+    $colors = [];
+    for ($y = 0; $y < 40; $y++) {
+        for ($x = 0; $x < 40; $x++) {
+            $colors[$image->rgb($x, $y)] = true;
+        }
+    }
+
+    expect(array_keys($colors))->toContain(0x000000, 0xFFFFFF)
+        ->and(array_keys($colors))->not->toContain(0xFF0000);
+});
+
+test('rotated and scaled filled shapes do not dither their outlines', function (string $shape): void {
+    $content = Content::factory()->make([
+        'base_width' => 40, 'base_height' => 40,
+        'layout' => ['elements' => [[
+            'type' => 'shape', 'width' => 30, 'height' => 30, 'x' => 5, 'y' => 5, 'rotation' => 13,
+            'settings' => ['shape' => $shape, 'fill_color' => '#FFFFFF', 'stroke_width' => 3, 'stroke_color' => '#303030', 'dithering' => 'blue-noise'],
+        ]]],
+    ]);
+    $snapshot = resolve(BaseContentRenderer::class)->previewSnapshot($content);
+    $stages = resolve(DisplayRasterEncoder::class)->previewStages(
+        $snapshot->png, 60, 60, 0, ['#FFFFFF', '#000000', '#FF0000'], false, $snapshot->layers,
+    );
+    $image = resolve(RasterPainter::class)->readBinary($stages['composite']);
+    $colors = [];
+    for ($y = 0; $y < 60; $y++) {
+        for ($x = 0; $x < 60; $x++) {
+            $colors[$image->rgb($x, $y)] = true;
+        }
+    }
+
+    expect(array_keys($colors))->toContain(0x000000, 0xFFFFFF)
+        ->and(array_keys($colors))->not->toContain(0xFF0000);
+})->with(['circle', 'rectangle', 'polygon', 'star']);
+
+test('display composition supports more than 255 element layers', function (): void {
+    $content = Content::factory()->make([
+        'base_width' => 1, 'base_height' => 1,
+        'layout' => ['elements' => array_fill(0, 256, [
+            'type' => 'shape', 'width' => 1, 'height' => 1,
+            'settings' => ['fill_color' => '#000000', 'stroke_width' => 0],
+        ])],
+    ]);
+    $snapshot = resolve(BaseContentRenderer::class)->previewSnapshot($content);
+    $stages = resolve(DisplayRasterEncoder::class)->previewStages(
+        $snapshot->png, 1, 1, 0, ['#FFFFFF', '#000000'], false, $snapshot->layers,
+    );
+
+    expect(resolve(RasterPainter::class)->readBinary($stages['composite'])->rgb(0, 0))->toBe(0x000000);
+});
+
+test('text preserves the existing background beneath transparent glyph edges', function (): void {
+    $content = Content::factory()->make([
+        'base_width' => 60, 'base_height' => 30,
+        'layout' => ['elements' => [
+            ['type' => 'shape', 'width' => 60, 'height' => 30, 'settings' => ['stroke_width' => 0, 'fill_color' => '#FF0000']],
+            ['type' => 'text', 'width' => 60, 'height' => 30, 'settings' => ['text' => 'Text'], 'style' => ['color' => '#000000']],
+        ]],
+    ]);
+    $snapshot = resolve(BaseContentRenderer::class)->previewSnapshot($content);
+    $stages = resolve(DisplayRasterEncoder::class)->previewStages(
+        $snapshot->png, 60, 30, 0, ['#FFFFFF', '#000000', '#FF0000'], false, $snapshot->layers,
+    );
+    $image = resolve(RasterPainter::class)->readBinary($stages['composite']);
+    $colors = [];
+    for ($y = 0; $y < 30; $y++) {
+        for ($x = 0; $x < 60; $x++) {
+            $colors[$image->rgb($x, $y)] = true;
+        }
+    }
+
+    expect(array_keys($colors))->toContain(0x000000, 0xFF0000)
+        ->and(array_keys($colors))->not->toContain(0xFFFFFF);
 });

@@ -37,7 +37,10 @@ final class DisplayRasterEncoder
         $palette = new DisplayPalette($colors);
         [$width, $height] = ContentDimensionValidator::contentOrientedDisplayDimensions($displayWidth, $displayHeight, $rotation);
         $resized = $this->scaler->scale($basePng, $displayWidth, $displayHeight, $rotation, $colors[0]);
-        $reduced = $this->barcodes->reduce($resized, $palette, $colors, $orderedDithering);
+        $normalLayers = array_values(array_filter($layers, static fn (array $layer): bool => $layer['type'] === 'raster'));
+        $reduced = $normalLayers === []
+            ? $this->barcodes->reduce($resized, $palette, $colors, $orderedDithering)
+            : $this->barcodes->compose($basePng, $width, $height, $normalLayers, $colors, $orderedDithering);
         $composite = $layers === []
             ? $reduced
             : $this->barcodes->compose($basePng, $width, $height, $layers, $colors, $orderedDithering);

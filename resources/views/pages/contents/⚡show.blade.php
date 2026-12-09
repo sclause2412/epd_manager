@@ -68,7 +68,6 @@ new #[Title('Content')] class extends Component
                 'rendering_mode' => $content->rendering_mode,
                 'schedule_interval' => $content->schedule_interval,
                 'language' => $content->language,
-                'dithering' => $content->dithering,
                 'data_source' => $content->data_source,
                 'layout' => null,
                 'last_editor_id' => $user->id,

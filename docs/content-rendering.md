@@ -22,8 +22,9 @@ variants; and `Epd2` contains EPD2 encoding and processing.
 On the content detail page, assigned editors and administrators can manually
 render the saved layout at its logical base resolution. The last successful
 PNG and its shared content hash are stored privately; a failure leaves that
-render intact. The hash covers the base pixels, content rotation, and the data
-and placement of separately rendered QR codes and barcodes. Manual requests
+render intact. The hash covers the base pixels, element layers and their color
+policies, content rotation, and the data and placement of separately rendered
+QR codes and barcodes. Manual requests
 run on the normal-priority queue. The page shows queued, running, completed,
 or failed status and checks running jobs every 60 seconds. A failed render
 keeps the previous successful image and hash. The display pipeline uses this
@@ -62,7 +63,7 @@ See the [rendering pipeline diagrams](display-rendering-pipeline.md).
 The editor, previews and base rendering use the unrotated configured
 dimensions. Rotation changes pixel order and dimensions when EPD2 output is
 encoded. The display pipeline supports proportional
-centering, CIEDE2000 palette matching, 4×4 Bayer ordered dithering, and EPD2
+centering, CIEDE2000 palette matching, per-element dithering, and EPD2
 rotation. Missing variants are rendered directly and shared by concurrent
 requests with identical effective inputs. Failures are retried on the high
 queue. QR codes and barcodes are inserted at display resolution in their original stacking
@@ -72,6 +73,16 @@ rather than the internal shared content hash.
 The renderer resolves dates and images on each live or manual request and reuses the
 saved render when their effective values and the layout are unchanged.
 External images still follow their 60-minute cache and last-good fallback.
+
+Text, date/time and icons default to dithering Off; an exactly available
+foreground color is preserved even if dithering is enabled. Shape outlines and
+lines always use the nearest palette color without dithering. Shape fills,
+gradients and images default to Blue Noise. Select Off, Blue Noise,
+Floyd–Steinberg, 4×4 Bayer, Atkinson, Jarvis or Stucki for each applicable
+element. Without dithering, unavailable colors map to the nearest display
+color, which may be the background. Images can use all display colors or a
+chosen logical/HEX color mapped to the nearest display color plus the display
+background. The former content-wide dithering setting is not used.
 
 Normal render failures notify active administrators and assigned editors
 after retries are exhausted. A base or display render over 50 MiB is critical and
@@ -99,7 +110,7 @@ Final preview shows five individually collapsible sections, initially expanded:
 3. **Resize rendering:** code-free normal content scaled proportionally and
    centered within the selected display dimensions.
 4. **Palette / Dithering rendering:** code-free normal content reduced to the
-   selected palette, with the content's configured dithering.
+   selected palette, with each element's configured dithering.
 5. **Composite rendering:** the final display pixels, including sharp codes and
    normal foreground layers in their original stacking order.
 
@@ -117,11 +128,11 @@ unrotated and can be inspected at native pixel size.
 
 The original, base image, resolved data and layers are captured together when
 Final preview opens, including unsaved editor changes. Simulation uses this
-private, user-bound snapshot and the captured dithering setting, not a later
+private, user-bound snapshot and its captured element settings, not a later
 layout or newly fetched data. It reuses the real scaler, palette/dithering and
-code-composition implementations. In layered content, reduction occurs between
-normal layer groups; the reduced overview is a code-free comparison, not a
-replacement for that layer-by-layer composition.
+code-composition implementations. Transparency is composited before reduction;
+the visible element's policy determines the reduction at each pixel. The reduced
+overview is a code-free comparison, not a replacement for the final composition.
 
 Preview PNGs and layer snapshots expire after 10 minutes. Reopen Final preview
 from the editor if the snapshot expires. Unavailable pipeline elements produce

@@ -55,14 +55,20 @@ test('display image computation does not hold a content transaction or overwrite
     $level = DB::transactionLevel();
     $delegate = resolve(InterventionRasterPainter::class);
     $painter = Mockery::mock(RasterPainter::class);
-    $painter->shouldReceive('canvas')->once()->andReturnUsing(function (int $width, int $height, bool $transparent) use ($content, $level, $delegate): RasterImage {
-        expect(DB::transactionLevel())->toBe($level);
-        Content::query()->findOrFail($content->id)->update(['name' => 'Edited while encoding']);
+    $changed = false;
+    $painter->shouldReceive('canvas')->andReturnUsing(function (int $width, int $height, bool $transparent) use ($content, $level, $delegate, &$changed): RasterImage {
+        if (! $changed) {
+            $changed = true;
+            expect(DB::transactionLevel())->toBe($level);
+            Content::query()->findOrFail($content->id)->update(['name' => 'Edited while encoding']);
+        }
 
         return $delegate->canvas($width, $height, $transparent);
     });
     $painter->shouldReceive('readBinary')->andReturnUsing($delegate->readBinary(...));
     $painter->shouldReceive('shape')->andReturnUsing($delegate->shape(...));
+    $painter->shouldReceive('inspectImage')->andReturnUsing($delegate->inspectImage(...));
+    $painter->shouldReceive('line')->andReturnUsing($delegate->line(...));
     $this->app->instance(RasterPainter::class, $painter);
 
     $variant = resolve(DisplayVariantCache::class)->generate($content, 10, 10, ['black'], ['#000000']);
@@ -76,18 +82,24 @@ test('display variants finish their frozen snapshot despite edits during encodin
     $content = resolve(BaseContentRenderer::class)->render(managedDisplayContent());
     $delegate = resolve(InterventionRasterPainter::class);
     $painter = Mockery::mock(RasterPainter::class);
-    $painter->shouldReceive('canvas')->once()->andReturnUsing(function (int $width, int $height, bool $transparent) use ($content, $change, $delegate): RasterImage {
-        $current = Content::query()->findOrFail($content->id);
-        $current->forceFill(match ($change) {
-            'layout' => ['layout' => ['elements' => []]],
-            'base' => ['base_render_hash' => str_repeat('a', 64)],
-            'rotation' => ['rotation' => 90],
-        })->save();
+    $changed = false;
+    $painter->shouldReceive('canvas')->andReturnUsing(function (int $width, int $height, bool $transparent) use ($content, $change, $delegate, &$changed): RasterImage {
+        if (! $changed) {
+            $changed = true;
+            $current = Content::query()->findOrFail($content->id);
+            $current->forceFill(match ($change) {
+                'layout' => ['layout' => ['elements' => []]],
+                'base' => ['base_render_hash' => str_repeat('a', 64)],
+                'rotation' => ['rotation' => 90],
+            })->save();
+        }
 
         return $delegate->canvas($width, $height, $transparent);
     });
     $painter->shouldReceive('readBinary')->andReturnUsing($delegate->readBinary(...));
     $painter->shouldReceive('shape')->andReturnUsing($delegate->shape(...));
+    $painter->shouldReceive('inspectImage')->andReturnUsing($delegate->inspectImage(...));
+    $painter->shouldReceive('line')->andReturnUsing($delegate->line(...));
     $this->app->instance(RasterPainter::class, $painter);
 
     $variant = resolve(DisplayVariantCache::class)->generate($content, 10, 10, ['black'], ['#000000']);
@@ -102,18 +114,44 @@ test('display variants finish their frozen snapshot despite edits during encodin
     }
 })->with(['layout', 'base', 'rotation']);
 
+test('changing an element dithering method creates a new variant without invalidating the old body', function (): void {
+    Storage::fake('local');
+    $content = managedDisplayContent();
+    $layout = $content->layout;
+    $layout['elements'][0]['settings']['fill_color'] = '#808080';
+    $layout['elements'][0]['settings']['dithering'] = 'none';
+    $content->update(['layout' => $layout]);
+    $first = resolve(DisplayVariantCache::class)->generate($content, 10, 10, ['black'], ['#000000']);
+    $oldBody = Storage::disk()->get($first->path);
+    $oldHash = $content->refresh()->base_render_hash;
+
+    $layout['elements'][0]['settings']['dithering'] = 'blue-noise';
+    $content->update(['layout' => $layout]);
+    $second = resolve(DisplayVariantCache::class)->generate($content, 10, 10, ['black'], ['#000000']);
+
+    expect($content->refresh()->base_render_hash)->not->toBe($oldHash)
+        ->and($second->response_id)->not->toBe($first->response_id)
+        ->and(Storage::disk()->get($first->path))->toBe($oldBody);
+});
+
 test('deactivation during encoding still prevents publication of a frozen snapshot', function (): void {
     Storage::fake('local');
     $content = resolve(BaseContentRenderer::class)->render(managedDisplayContent());
     $delegate = resolve(InterventionRasterPainter::class);
     $painter = Mockery::mock(RasterPainter::class);
-    $painter->shouldReceive('canvas')->once()->andReturnUsing(function (int $width, int $height, bool $transparent) use ($content, $delegate): RasterImage {
-        Content::query()->findOrFail($content->id)->update(['active' => false]);
+    $changed = false;
+    $painter->shouldReceive('canvas')->andReturnUsing(function (int $width, int $height, bool $transparent) use ($content, $delegate, &$changed): RasterImage {
+        if (! $changed) {
+            $changed = true;
+            Content::query()->findOrFail($content->id)->update(['active' => false]);
+        }
 
         return $delegate->canvas($width, $height, $transparent);
     });
     $painter->shouldReceive('readBinary')->andReturnUsing($delegate->readBinary(...));
     $painter->shouldReceive('shape')->andReturnUsing($delegate->shape(...));
+    $painter->shouldReceive('inspectImage')->andReturnUsing($delegate->inspectImage(...));
+    $painter->shouldReceive('line')->andReturnUsing($delegate->line(...));
     $this->app->instance(RasterPainter::class, $painter);
 
     expect(fn () => resolve(DisplayVariantCache::class)->generate($content, 10, 10, ['black'], ['#000000']))

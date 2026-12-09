@@ -18,6 +18,8 @@ interface RasterImage
 
     public function rgb(int $x, int $y): int;
 
+    public function opacity(int $x, int $y): float;
+
     public function resizeNearest(int $width, int $height): void;
 
     public function resize(int $width, int $height): void;

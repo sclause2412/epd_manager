@@ -19,6 +19,8 @@ hashing are governed by this project's own requirements.
 - Create, duplicate, and manage content and layouts.
 - Edit and preview text, date/time, shapes, images, icons, QR codes, and
   barcodes.
+- Configure dithering per element: text and icons default to Off; shape fills
+  and images default to Blue Noise. Outlines and codes remain undithered.
 - Simulate one admin-managed display profile in Final preview, with five
   collapsible rendering stages and session-scoped visibility preferences.
 - Queue manual base renders with effective-data caching and render-failure

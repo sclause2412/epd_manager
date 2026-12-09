@@ -157,7 +157,7 @@ Each content must support, at minimum:
 -   Live or scheduled rendering mode and schedule interval where
     applicable.
 -   Content language setting.
--   Dithering setting.
+-   Per-element dithering settings.
 -   Data-source configuration.
 -   Element/layout configuration.
 -   Content-specific uploaded assets.
@@ -248,9 +248,8 @@ for all rotations.
 ### Content creation defaults
 
 -   Creation requires only name, base width, and base height.
--   New content defaults: Active, Live rendering, rotation 0°, English
-    language, and the project's centrally defined default dithering
-    algorithm.
+-   New content defaults: Active, Live rendering, rotation 0°, and English
+    language. Element dithering defaults are specified in section 12.
 -   Additional settings may be configured after creation.
 -   The creator is automatically assigned using ordinary assignment
     rules. If the creator lacks Edit, they cannot edit after creation
@@ -1065,8 +1064,8 @@ pipeline as a real display request.
     forbidden.
 -   Profiles are used for editor simulation; no profile-to-API-key
     assignment.
--   Content rotation, scaling, and dithering are content settings, not
-    display-profile settings.
+-   Rotation and scaling are content settings; dithering is configured
+    per element, not per display profile.
 
 ### Logical color table
 
@@ -1097,6 +1096,23 @@ pipeline as a real display request.
 -   Do not distribute Delta E directly as a vector in error diffusion;
     use an appropriate linear color-space method for error diffusion.
 -   Ordered dithering uses a 4 × 4 Bayer threshold matrix.
+-   Configure dithering per element. Offer Off, Blue Noise,
+    Floyd–Steinberg, 4 × 4 Bayer, Atkinson, Jarvis, and Stucki.
+    Blue Noise is the default wherever dithering is enabled by default.
+    Do not use the former content-wide dithering setting.
+-   Text, date/time, and icons default to Off. When their configured
+    color exists in the display palette, preserve that color even when
+    dithering is enabled; antialiased edges must not introduce other
+    foreground colors.
+-   Shape outlines never dither and use the nearest display color.
+    Shape fills, including gradients, and images default to Blue Noise;
+    their dithering method is configurable per element.
+-   Images default to reducing against all display colors. An image may
+    instead select one logical or HEX foreground color and reduce against
+    the display background plus the nearest available display color to
+    that selection, even if the two map to the same color.
+-   Apply these defaults to existing elements without a per-element
+    setting as well as newly created elements.
 -   Test experimentally against e-paper reference images.
 -   Transparency compositing occurs before color reduction.
 -   QR/barcodes are separate, sharp, and not dithered.

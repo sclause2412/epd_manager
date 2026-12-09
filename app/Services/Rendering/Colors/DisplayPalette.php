@@ -19,6 +19,9 @@ final class DisplayPalette
     /** @var list<array{float, float, float}> */
     private array $colors;
 
+    /** @var list<int> */
+    private array $rgbColors;
+
     /** @var array<int, array{int, float, int, float}> */
     private array $matches = [];
 
@@ -26,10 +29,11 @@ final class DisplayPalette
     public function __construct(array $colors)
     {
         throw_if($colors === [], InvalidArgumentException::class, 'A display palette must contain a background color.');
-        $this->colors = array_map(
-            fn (string $color): array => PerceptualColor::lab((int) hexdec(substr(LogicalColors::toHex($color), 1))),
+        $this->rgbColors = array_map(
+            fn (string $color): int => (int) hexdec(substr(LogicalColors::toHex($color), 1)),
             $colors,
         );
+        $this->colors = array_map(PerceptualColor::lab(...), $this->rgbColors);
     }
 
     public function nearest(int $rgb): int
@@ -40,13 +44,31 @@ final class DisplayPalette
     public function ordered(int $rgb, int $x, int $y): int
     {
         throw_if($x < 0 || $y < 0, InvalidArgumentException::class, 'Display pixel coordinates must be non-negative.');
+
+        return $this->threshold($rgb, (self::BAYER[$y % 4][$x % 4] + 0.5) / 16);
+    }
+
+    public function threshold(int $rgb, float $threshold): int
+    {
+        throw_if($threshold < 0 || $threshold > 1, InvalidArgumentException::class, 'Invalid dithering threshold.');
         [$first, $firstDistance, $second, $secondDistance] = $this->closest($rgb);
         if ($firstDistance === 0.0 || $first === $second) {
             return $first;
         }
-        $threshold = (self::BAYER[$y % 4][$x % 4] + 0.5) / 16;
 
         return $threshold < $firstDistance / ($firstDistance + $secondDistance) ? $second : $first;
+    }
+
+    public function rgb(int $index): int
+    {
+        throw_unless(isset($this->rgbColors[$index]), InvalidArgumentException::class, 'Invalid display palette index.');
+
+        return $this->rgbColors[$index];
+    }
+
+    public function contains(int $rgb): bool
+    {
+        return in_array($rgb, $this->rgbColors, true);
     }
 
     /** @return array{int, float, int, float} */

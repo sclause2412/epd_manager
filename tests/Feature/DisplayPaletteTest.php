@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use App\Services\Rendering\Colors\DisplayPalette;
+use App\Services\Rendering\Colors\ElementDither;
 use App\Services\Rendering\Colors\PerceptualColor;
 
 test('CIEDE2000 matches independent reference values', function (array $first, array $second, float $expected): void {
@@ -48,4 +49,61 @@ test('perceptual color distance handles hue differences greater than 180 degrees
     expect(PerceptualColor::deltaE2000($first, $second))
         ->toEqualWithDelta(PerceptualColor::deltaE2000($second, $first), 0.00005)
         ->toBeGreaterThan(0.0);
+});
+
+test('each dithering method is deterministic and produces both palette colors for mid gray', function (string $method): void {
+    $palette = new DisplayPalette(['#FFFFFF', '#000000']);
+    $render = function () use ($method, $palette): array {
+        $dither = new ElementDither(32, 32, str_repeat(pack('V', 1), 32 * 32));
+        $pixels = [];
+        for ($y = 0; $y < 32; $y++) {
+            for ($x = 0; $x < 32; $x++) {
+                $pixels[] = $dither->color(0x808080, $x, $y, 1, $palette, $method);
+            }
+        }
+
+        return $pixels;
+    };
+
+    $pixels = $render();
+
+    expect(array_unique($pixels))->toContain(0x000000, 0xFFFFFF)
+        ->and($render())->toBe($pixels);
+})->with(['blue-noise', 'floyd-steinberg', 'ordered', 'atkinson', 'jarvis', 'stucki']);
+
+test('error diffusion does not cross element boundaries', function (string $method): void {
+    $palette = new DisplayPalette(['#FFFFFF', '#000000']);
+    $separate = new ElementDither(2, 1, pack('V2', 1, 2));
+    $separate->color(0x808080, 0, 0, 1, $palette, $method);
+    $second = $separate->color(0x808080, 1, 0, 2, $palette, $method);
+
+    expect($second)->toBe($palette->rgb($palette->nearest(0x808080)));
+})->with(['floyd-steinberg', 'atkinson', 'jarvis', 'stucki']);
+
+test('blue noise does not use the Bayer pattern and avoids isolated adjacent dark pixels at low density', function (): void {
+    $palette = new DisplayPalette(['#FFFFFF', '#000000']);
+    $owners = str_repeat(pack('V', 1), 32 * 32);
+    $blue = new ElementDither(32, 32, $owners);
+    $bayer = new ElementDither(32, 32, $owners);
+    $pixels = [];
+    $ordered = [];
+    for ($y = 0; $y < 32; $y++) {
+        for ($x = 0; $x < 32; $x++) {
+            $pixels[] = $blue->color(0xD0D0D0, $x, $y, 1, $palette, 'blue-noise');
+            $ordered[] = $bayer->color(0xD0D0D0, $x, $y, 1, $palette, 'ordered');
+        }
+    }
+    $dark = count(array_filter($pixels, static fn (int $color): bool => $color === 0));
+    $adjacent = 0;
+    for ($y = 0; $y < 32; $y++) {
+        for ($x = 0; $x < 32; $x++) {
+            if ($pixels[$y * 32 + $x] === 0 && $pixels[$y * 32 + (($x + 1) % 32)] === 0) {
+                $adjacent++;
+            }
+        }
+    }
+
+    expect($pixels)->not->toBe($ordered)
+        ->and($dark)->toBeGreaterThan(0)
+        ->and($adjacent)->toBeLessThan($dark / 2);
 });

@@ -24,7 +24,7 @@ use Throwable;
 
 final class DisplayVariantCache
 {
-    public const CODE_COMPOSITION_VERSION = 'qr-code-composition-v1';
+    public const CODE_COMPOSITION_VERSION = 'element-dithering-v1';
 
     private bool $checkedBase = false;
 
@@ -118,7 +118,6 @@ final class DisplayVariantCache
                         $content->aspect_ratio, (float) $content->aspect_ratio_tolerance,
                         $width, $height, $content->rotation,
                     ), DisplayDimensionsIncompatible::class, 'The display dimensions are incompatible with this content.');
-                    throw_unless(in_array($content->dithering, ['ordered', 'none'], true), RuntimeException::class, 'The content dithering setting is invalid.');
                     if ($snapshot === null) {
                         throw_unless(is_string($content->base_render_hash) && is_string($content->base_render_path), RuntimeException::class, 'The base rendering is unavailable.');
                         $layersJson = Storage::disk()->get($content->base_render_path.'.layers.json');
@@ -133,8 +132,8 @@ final class DisplayVariantCache
                     }
                     $key = hash('sha256', json_encode([
                         $content->id, $baseHash, $width, $height,
-                        $content->rotation, $content->dithering, '#FFFFFF', $names, $colors, 'EPD2', $version,
-                        ...($layers === [] ? [] : [self::CODE_COMPOSITION_VERSION]),
+                        $content->rotation, '#FFFFFF', $names, $colors, 'EPD2', $version,
+                        self::CODE_COMPOSITION_VERSION,
                     ], JSON_THROW_ON_ERROR));
                     $variant = DisplayVariant::query()->find($key);
                     if ($variant !== null && Storage::disk()->exists($variant->path)) {
@@ -158,7 +157,7 @@ final class DisplayVariantCache
                 $content = $prepared['content'];
                 $binary = $prepared['binary'] ?? $this->encoder->encode(
                     $prepared['png'], $width, $height, $content->rotation, '#FFFFFF', $colors,
-                    $content->dithering === 'ordered', $version, $prepared['layers'],
+                    false, $version, $prepared['layers'],
                 );
                 $hash = hash('sha256', $binary);
                 $bodyLock = Cache::lock('display-variant-body:'.$hash, 3600);

@@ -37,9 +37,6 @@ new #[Title('Final view')] class extends Component
     #[Locked]
     public string $baseImageToken = '';
 
-    #[Locked]
-    public string $dithering = 'none';
-
     /** @var array<string, string> */
     #[Locked]
     public array $stageImages = [];
@@ -115,7 +112,6 @@ new #[Title('Final view')] class extends Component
         $this->contentId = $content->id;
         $this->contentName = $content->name;
         $this->canEdit = Gate::allows('update', $content);
-        $this->dithering = $content->dithering;
         $draft = session()->pull('content-layout-preview-'.$content->id);
 
         if ($draft !== null) {
@@ -204,8 +200,7 @@ new #[Title('Final view')] class extends Component
 
                 return;
             }
-            throw_unless(in_array($this->dithering, ['ordered', 'none'], true), RuntimeException::class, 'The content dithering setting is invalid.');
-            $images = $encoder->previewStages($snapshot['png'], $profile->width, $profile->height, $this->contentRotation, array_map(LogicalColors::toHex(...), $profile->colors), $this->dithering === 'ordered', $snapshot['layers']);
+            $images = $encoder->previewStages($snapshot['png'], $profile->width, $profile->height, $this->contentRotation, array_map(LogicalColors::toHex(...), $profile->colors), false, $snapshot['layers']);
             $tokens = [];
             foreach ($images as $stage => $png) {
                 $tokens[$stage] = $previewImages->put($this->contentId, $userId, $png);
@@ -393,7 +388,6 @@ new #[Title('Final view')] class extends Component
         <flux:text>
             {{ __('Simulated display') }}: {{ $simulatedProfile['width'] }} × {{ $simulatedProfile['height'] }} px
             · {{ implode(', ', $simulatedProfile['colors']) }}
-            · {{ __('Dithering') }}: {{ $dithering }}
         </flux:text>
     @endif
 
