@@ -19,6 +19,8 @@ hashing are governed by this project's own requirements.
 - Create, duplicate, and manage content and layouts.
 - Edit and preview text, date/time, shapes, images, icons, QR codes, and
   barcodes.
+- Simulate one admin-managed display profile in Final preview, with five
+  collapsible rendering stages and session-scoped visibility preferences.
 - Queue manual base renders with effective-data caching and render-failure
   email notifications.
 - Assign each content a permanent numeric content ID, visible in the content
@@ -34,8 +36,7 @@ hashing are governed by this project's own requirements.
 - View assigned content in the setup overview.
 
 The project is under development. Weather, calendar, and news elements are
-currently placeholders. QR codes are temporarily omitted from
-display output, and automatic scheduled content rendering is not yet available.
+currently placeholders. Automatic scheduled content rendering is not yet available.
 Overview previews currently show the code-free base render; the target
 specification requires separately composited QR/barcodes, which is not yet
 implemented. See the [rendering pipeline diagrams](docs/display-rendering-pipeline.md).

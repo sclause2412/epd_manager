@@ -100,7 +100,7 @@ final class DisplayBarcodeComposer
     }
 
     /** @param list<string> $colors */
-    private function reduce(RasterImage $image, DisplayPalette $palette, array $colors, bool $ordered): RasterImage
+    public function reduce(RasterImage $image, DisplayPalette $palette, array $colors, bool $ordered): RasterImage
     {
         $result = $this->painter->canvas($image->width(), $image->height(), false);
         for ($y = 0; $y < $image->height(); $y++) {

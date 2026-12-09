@@ -137,8 +137,11 @@ invalid snapshots fail explicitly. These files are published and removed with
 their base render. Barcode-only changes select new version-keyed variants after
 a successful base render; previously issued transfers remain available.
 
-QR codes are temporarily omitted from display output. Weather,
-calendar, news, and chart elements are not available for base rendering.
+QR codes also use sharp display-resolution composition and preserve element
+ordering. The editor's Final preview can simulate one admin-managed display
+profile without an API request or a physical display; see
+[display simulation](content-rendering.md#final-preview-and-display-simulation).
+Weather, calendar, news, and chart elements are not available for base rendering.
 Automatic scheduled rendering is not implemented: scheduled content uses its
 last successful base rendering, or renders once on its first request if none
 exists. A manual base render can update it.

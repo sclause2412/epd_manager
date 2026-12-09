@@ -15,5 +15,7 @@ final readonly class BaseRenderSnapshot
         public string $png,
         public array $layers,
         public string $hash,
+        public ?string $previewPng = null,
+        public bool $missingImages = false,
     ) {}
 }

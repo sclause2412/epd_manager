@@ -993,6 +993,15 @@ pipeline as a real display request.
     only creates the base rendering.
 -   Editor preview is an explicit user action and follows preview/save
     contract in section 9.
+-   Final preview exposes five independently collapsible sections:
+    original/final preview, code-free base rendering, display resize,
+    palette reduction/dithering, and final display composition.
+    All sections start expanded; visibility changes persist only in
+    the current session.
+-   Display simulation selects exactly one Admin-created profile and
+    runs only on explicit user action. Use frozen resolved inputs from
+    the current preview, including unsaved edits, without publishing
+    saved base renders or display transfers.
 -   Overview preview is a separate server-side cached, unrotated
     composition of the last successful base render and its separately
     rendered QR/barcodes. The base render itself remains free of
@@ -1045,9 +1054,11 @@ pipeline as a real display request.
 ### Display profiles
 
 -   Admin-only management.
--   Fields: width, height, ordered list of arbitrary HEX colors.
+-   Fields: width, height, ordered list of supported logical color names.
+-   Profiles may select logical colors only, not arbitrary HEX values.
+    Resolve their HEX values through the shared logical color definitions.
 -   First color is background; remaining colors are content colors.
--   Validate HEX values and normalize consistently.
+-   Validate logical color names against the shared supported colors.
 -   Number and order of colors matter; no artificial maximum, but warn
     about unusually large palettes.
 -   Duplicate profiles with same dimensions and same ordered palette are

@@ -9,6 +9,8 @@ use Illuminate\Support\Facades\Route;
 Route::view('/', 'welcome')->name('home');
 
 Route::middleware(['auth', 'verified'])->group(function (): void {
+    Route::livewire('/display-profiles', 'pages::display-profiles.index')
+        ->middleware('can:manage-display-profiles')->name('display-profiles.index');
     Route::livewire('/contents', 'pages::contents.index')->name('contents.index');
     Route::livewire('/contents/create', 'pages::contents.create')->name('contents.create');
     Route::livewire('/contents/{content}', 'pages::contents.show')->name('contents.show');

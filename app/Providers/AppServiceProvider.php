@@ -58,6 +58,7 @@ final class AppServiceProvider extends ServiceProvider
     {
         Date::use(CarbonImmutable::class);
         Gate::policy(Content::class, ContentPolicy::class);
+        Gate::define('manage-display-profiles', fn (User $user): bool => $user->is_active && $user->permission_admin);
 
         DB::prohibitDestructiveCommands(
             app()->isProduction(),

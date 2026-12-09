@@ -65,10 +65,9 @@ encoded. The display pipeline supports proportional
 centering, CIEDE2000 palette matching, 4×4 Bayer ordered dithering, and EPD2
 rotation. Missing variants are rendered directly and shared by concurrent
 requests with identical effective inputs. Failures are retried on the high
-queue. Barcodes are inserted at display resolution in their original stacking
+queue. QR codes and barcodes are inserted at display resolution in their original stacking
 order, with integer modules, nearest-palette colors, and no dithering or
-interpolation. QR composition remains outstanding; QR elements are omitted
-from display output for now. The API image hash covers the complete EPD2 body
+interpolation. The API image hash covers the complete EPD2 body
 rather than the internal shared content hash.
 The renderer resolves dates and images on each live or manual request and reuses the
 saved render when their effective values and the layout are unchanged.
@@ -90,6 +89,50 @@ border adds solid black 2-pixel element bounds. Circles, polygons, and stars
 also show a red 2-pixel circumellipse; stars show their inner-radius ellipse in
 green. For non-square elements these guides are ellipses. They appear only in
 bordered previews, not final output.
+
+### Final preview and display simulation
+
+Final preview shows five individually collapsible sections, initially expanded:
+
+1. **Original / Final preview:** logical base resolution, including codes.
+2. **Base rendering:** logical base resolution without QR codes or barcodes.
+3. **Resize rendering:** code-free normal content scaled proportionally and
+   centered within the selected display dimensions.
+4. **Palette / Dithering rendering:** code-free normal content reduced to the
+   selected palette, with the content's configured dithering.
+5. **Composite rendering:** the final display pixels, including sharp codes and
+   normal foreground layers in their original stacking order.
+
+Administrators manage profiles under **Display profiles**, specifying physical
+width/height and an ordered selection of supported logical colors. The first
+color is the background. Arbitrary HEX colors are not accepted. Identical
+dimensions and ordered colors cannot be saved twice; changing the order creates
+a different profile. Profiles do not change real display requests.
+
+Assigned editors and administrators select one profile and explicitly press
+**Simulate display**. Profile selection alone does not render anything and
+clears results from the previous profile. Content dimension/aspect-ratio rules
+still apply, including the orientation swap for 90/270 degrees. Previews remain
+unrotated and can be inspected at native pixel size.
+
+The original, base image, resolved data and layers are captured together when
+Final preview opens, including unsaved editor changes. Simulation uses this
+private, user-bound snapshot and the captured dithering setting, not a later
+layout or newly fetched data. It reuses the real scaler, palette/dithering and
+code-composition implementations. In layered content, reduction occurs between
+normal layer groups; the reduced overview is a code-free comparison, not a
+replacement for that layer-by-layer composition.
+
+Preview PNGs and layer snapshots expire after 10 minutes. Reopen Final preview
+from the editor if the snapshot expires. Unavailable pipeline elements produce
+an explicit error while retaining the original layout preview. Simulation does
+not acquire base/display rendering locks, publish saved base images, generate
+EPD2 transfers or modify the editor draft. Missing or incompatible profiles
+cannot leave a previous display result visible.
+
+Expanded/collapsed sections are remembered in the current login session across
+navigation and profile changes; a new session starts with every section open.
+Changing visibility does not regenerate images.
 
 ## Shapes
 

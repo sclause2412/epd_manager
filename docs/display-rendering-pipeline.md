@@ -194,6 +194,28 @@ encoding. The API image hash is **SHA-256 of the entire EPD2 body**, including
 the header, not the internal content hash. Output errors, including size-limit
 failures, follow the error handling described in section 5.
 
+## Final-preview inspection
+
+Final preview exposes the original image with codes, the code-free base image,
+the scaled normal image, its palette/dithering reduction, and the final
+composite. The five sections are initially expanded; their visibility is
+remembered only in the current login session.
+
+An editor selects exactly one admin-managed display profile (physical
+dimensions and ordered logical colors, background first), then explicitly
+starts simulation. The same scaler, palette mapping/dithering and sharp
+QR/barcode composer used for EPD2 output produce the preview pixels. The
+simulation remains in content orientation; rotation is still an encoding step.
+For interleaved codes and normal layers, reduction/composition repeats in the
+saved layer order; the code-free reduction is shown separately for comparison.
+
+The original and base images share frozen resolved inputs from the saved layout
+or unsaved draft. These images, transparent layers/code configuration, and
+simulation PNGs are kept privately in the user-bound preview cache for 10 minutes.
+There are no persistent resize/reduction/composite PNG files. Simulation neither
+publishes base/variant files nor acquires display/base rendering locks.
+See [Final preview and display simulation](content-rendering.md#final-preview-and-display-simulation).
+
 ## Cache rules
 
 - **Source cache:** refreshed lazily, not by a dedicated fetch timer.

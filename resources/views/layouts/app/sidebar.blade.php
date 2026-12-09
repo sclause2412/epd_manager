@@ -39,6 +39,12 @@
                         {{ __('Setup') }}
                     </flux:sidebar.item>
                 @endif
+                @can('manage-display-profiles')
+                    <flux:sidebar.item icon="rectangle-stack" :href="route('display-profiles.index')"
+                        :current="request()->routeIs('display-profiles.*')" wire:navigate>
+                        {{ __('Display profiles') }}
+                    </flux:sidebar.item>
+                @endcan
             </flux:sidebar.group>
         </flux:sidebar.nav>
 

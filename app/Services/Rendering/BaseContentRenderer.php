@@ -50,12 +50,19 @@ final class BaseContentRenderer
         return $this->generateSnapshot($content, requireCurrent: false);
     }
 
-    private function generateSnapshot(Content $content, bool $requireCurrent): BaseRenderSnapshot
+    public function previewSnapshot(Content $content): BaseRenderSnapshot
+    {
+        return $this->generateSnapshot($content, requireCurrent: false, publish: false);
+    }
+
+    private function generateSnapshot(Content $content, bool $requireCurrent, bool $publish = true): BaseRenderSnapshot
     {
         $this->warnings = [];
 
-        $result = Cache::lock('base-render:'.$content->id, 3600)->block(30, function () use ($content, $requireCurrent): BaseRenderSnapshot {
-            $content = Content::query()->findOrFail($content->id);
+        $generate = function () use ($content, $requireCurrent, $publish): BaseRenderSnapshot {
+            if ($publish) {
+                $content = Content::query()->findOrFail($content->id);
+            }
             $elements = $content->layout['elements'] ?? [];
             throw_unless(is_array($elements), RuntimeException::class, 'The saved layout is invalid.');
 
@@ -110,7 +117,7 @@ final class BaseContentRenderer
                 'images' => $imageIdentities,
             ], JSON_THROW_ON_ERROR));
             $disk = Storage::disk();
-            if ($inputHash === $content->base_render_input_hash
+            if ($publish && $inputHash === $content->base_render_input_hash
                 && is_string($content->base_render_hash) && is_string($content->base_render_path)
                 && $disk->exists($content->base_render_path)
                 && $disk->exists($content->base_render_path.'.layers.json')
@@ -140,6 +147,23 @@ final class BaseContentRenderer
             }
             $image = $this->painter->readBinary($png);
             $hash = $this->contentHash($image, $codes, $content->rotation, $layers);
+
+            if (! $publish) {
+                $previewElements = [];
+                $previewImages = [];
+                foreach ($displayOrder as $entry) {
+                    if (is_int($entry) && isset($resolvedImages[$entry])) {
+                        $previewImages[count($previewElements)] = $resolvedImages[$entry];
+                    }
+                    $previewElements[] = is_int($entry) ? $normalElements[$entry] : $entry;
+                }
+                $previewPng = $this->renderer->render(
+                    $previewElements, $content->base_width, $content->base_height,
+                    language: $content->language, contentId: $content->id, resolvedImages: $previewImages,
+                );
+
+                return new BaseRenderSnapshot($content, $png, $layers, $hash, $previewPng, $this->renderer->hasMissingImages());
+            }
 
             $path = 'base-renders/'.$content->id.'/'.Str::uuid().'.png';
             try {
@@ -188,7 +212,10 @@ final class BaseContentRenderer
             }
 
             return new BaseRenderSnapshot($requireCurrent ? ($published ?? $content) : $content, $png, $layers, $hash);
-        });
+        };
+        $result = $publish
+            ? Cache::lock('base-render:'.$content->id, 3600)->block(30, $generate)
+            : $generate();
         throw_unless($result instanceof BaseRenderSnapshot, RuntimeException::class, 'The base rendering could not be generated.');
 
         return $result;

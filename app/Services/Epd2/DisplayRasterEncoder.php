@@ -21,6 +21,35 @@ final class DisplayRasterEncoder
     ) {}
 
     /**
+     * @param  list<string>  $colors
+     * @param  list<DisplayLayer>  $layers
+     * @return array{resized: string, reduced: string, composite: string}
+     */
+    public function previewStages(
+        string $basePng,
+        int $displayWidth,
+        int $displayHeight,
+        int $rotation,
+        array $colors,
+        bool $orderedDithering,
+        array $layers = [],
+    ): array {
+        $palette = new DisplayPalette($colors);
+        [$width, $height] = ContentDimensionValidator::contentOrientedDisplayDimensions($displayWidth, $displayHeight, $rotation);
+        $resized = $this->scaler->scale($basePng, $displayWidth, $displayHeight, $rotation, $colors[0]);
+        $reduced = $this->barcodes->reduce($resized, $palette, $colors, $orderedDithering);
+        $composite = $layers === []
+            ? $reduced
+            : $this->barcodes->compose($basePng, $width, $height, $layers, $colors, $orderedDithering);
+
+        return [
+            'resized' => $resized->png(),
+            'reduced' => $reduced->png(),
+            'composite' => $composite->png(),
+        ];
+    }
+
+    /**
      * @param  list<string|null>  $planeColors
      * @param  list<DisplayLayer>  $layers
      */
