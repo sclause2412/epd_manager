@@ -219,7 +219,7 @@ new class extends Component
             </div>
         @else
             @error('setupData')
-                <flux:callout variant="danger" icon="x-circle" heading="{{ $message }}" />
+                <flux:callout variant="danger" icon="circle-x" heading="{{ $message }}" />
             @enderror
 
             <div class="flex justify-center">
@@ -280,8 +280,9 @@ new class extends Component
 
                     <button @click="copy()"
                         class="cursor-pointer border-l border-stone-200 px-3 transition-colors dark:border-stone-600">
-                        <flux:icon.document-duplicate x-show="!copied" variant="outline"></flux:icon>
-                            <flux:icon.check x-show="copied" variant="solid" class="text-green-500">
+                        <flux:icon.copy x-show="!copied" variant="outline">
+                            </flux:icon>
+                            <flux:icon.check x-show="copied" variant="outline" class="text-green-500">
                                 </flux:icon>
                     </button>
                 @endempty

@@ -71,6 +71,16 @@ test('EPD2 preserves plane order and encodes rotated pixels', function (int $rot
     '270 degrees' => [270, "\x00\x02\x00\x03\x03\x06\x18\x01"],
 ]);
 
+test('EPD2 V1 encodes the rotated raster and maps its color planes', function (): void {
+    $painter = resolve(RasterPainter::class);
+    $image = $painter->canvas(3, 2, false);
+    $painter->line($image, 0, 0, 0, 0, 'black');
+
+    $binary = resolve(Epd2Encoder::class)->encodeV1($image, 1, fn (int $rgb): ?int => $rgb === 0 ? 0 : null, 90);
+
+    expect($binary)->toBe("\x00\x02\x00\x03\x01\x10");
+});
+
 test('EPD2 rejects pixels assigned to an invalid plane', function (): void {
     $image = resolve(RasterPainter::class)->canvas(1, 1, false);
 

@@ -2,7 +2,8 @@
 
 declare(strict_types=1);
 
-use App\Services\Epd2\ImageProcessor;
+use App\Services\Epd2\DisplayRasterEncoder;
+use App\Services\Epd2\Epd2Encoder;
 use App\Services\Rendering\ContentLayoutRenderer;
 use App\Services\Rendering\Raster\InterventionRasterImage;
 use App\Services\Rendering\Raster\RasterPainter;
@@ -19,44 +20,18 @@ test('EPD conversion preserves color planes and bit order across byte boundaries
     foreach ([0 => 'black', 1 => 'red', 2 => 'yellow', 7 => 'red', 8 => 'black'] as $x => $color) {
         $painter->line($image, $x, 0, $x, 0, $color);
     }
-    $path = tempnam(sys_get_temp_dir(), 'epd-test-');
-    expect($path)->not->toBeFalse();
-    file_put_contents($path, $image->png());
+    $planes = [0x000000 => 0, 0xFF0000 => 1, 0xFFFF00 => 2];
+    $binary = resolve(Epd2Encoder::class)->encode($image, 3, fn (int $rgb): ?int => $planes[$rgb] ?? null);
 
-    try {
-        $binary = resolve(ImageProcessor::class)->process($path, 9, 1, ['black', 'red', 'yellow']);
-
-        expect($binary)->toBe(pack('nnC', 9, 1, 3)."\x01\x01\x82\x00\x04\x00");
-    } finally {
-        File::delete($path);
-    }
+    expect($binary)->toBe(pack('nnC', 9, 1, 3)."\x01\x01\x82\x00\x04\x00");
 });
 
-test('EPD conversion rejects images with incorrect dimensions', function (): void {
-    $path = tempnam(sys_get_temp_dir(), 'epd-test-');
-    expect($path)->not->toBeFalse();
-    file_put_contents($path, resolve(RasterPainter::class)->canvas(2, 1, false)->png());
-
-    try {
-        expect(fn (): string => resolve(ImageProcessor::class)->process($path, 1, 1, ['black']))
-            ->toThrow(RuntimeException::class, 'Generated PNG has the wrong dimensions.');
-    } finally {
-        File::delete($path);
-    }
-});
-
-test('EPD conversion rejects non-PNG images', function (): void {
-    $path = tempnam(sys_get_temp_dir(), 'epd-test-');
-    expect($path)->not->toBeFalse();
+test('EPD conversion rejects non-indexed images', function (): void {
     $jpeg = resolve(ImageManagerInterface::class)->createImage(1, 1)->fill('#ffffff')->encodeUsingFormat(Format::JPEG);
-    file_put_contents($path, (string) $jpeg);
+    $palette = ['white' => ['name' => 'white', 'hex' => '#FFFFFF'], 'black' => ['name' => 'black', 'hex' => '#000000']];
 
-    try {
-        expect(fn (): string => resolve(ImageProcessor::class)->process($path, 1, 1, ['black']))
-            ->toThrow(RuntimeException::class, 'The raster image is not a PNG.');
-    } finally {
-        File::delete($path);
-    }
+    expect(fn (): string => resolve(DisplayRasterEncoder::class)->encodeIndexed((string) $jpeg, $palette, ['black'], 0, 1))
+        ->toThrow(RuntimeException::class, 'The finished rendering does not have an indexed palette.');
 });
 
 test('nearest-neighbor resizing preserves pixels when shrinking or enlarging', function (): void {

@@ -33,6 +33,39 @@ final class InterventionRasterPainter implements RasterPainter
         return new InterventionRasterImage($image);
     }
 
+    public function checkerboard(int $width, int $height, string $color): RasterImage
+    {
+        $tileWidth = min(2, $width);
+        $tileHeight = min(2, $height);
+        $image = $this->images->createImage($tileWidth, $tileHeight)->fill('#FFFFFF');
+        $color = LogicalColors::toHex($color);
+        $image->drawPixel(0, 0, $color);
+        if ($tileWidth === 2 && $tileHeight === 2) {
+            $image->drawPixel(1, 1, $color);
+        }
+
+        while ($tileWidth < $width || $tileHeight < $height) {
+            $nextWidth = min($width, $tileWidth * 2);
+            $nextHeight = min($height, $tileHeight * 2);
+            $expanded = $this->images->createImage($nextWidth, $nextHeight);
+            $expanded->insert($image);
+            if ($nextWidth > $tileWidth) {
+                $expanded->insert($image, $tileWidth);
+            }
+            if ($nextHeight > $tileHeight) {
+                $expanded->insert($image, 0, $tileHeight);
+            }
+            if ($nextWidth > $tileWidth && $nextHeight > $tileHeight) {
+                $expanded->insert($image, $tileWidth, $tileHeight);
+            }
+            $image = $expanded;
+            $tileWidth = $nextWidth;
+            $tileHeight = $nextHeight;
+        }
+
+        return new InterventionRasterImage($image);
+    }
+
     public function readPng(string $path): RasterImage
     {
         $image = $this->images->decodePath($path);

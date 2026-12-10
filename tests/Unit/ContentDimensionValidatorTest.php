@@ -85,6 +85,17 @@ test('display validation reports actual aspect ratio and deviation', function ()
         ->and($result['reference'])->toBe('configured');
 });
 
+test('display validation uses base dimensions as the aspect ratio when none is configured', function (): void {
+    $result = ContentDimensionValidator::evaluateDisplayCompatibility(
+        800, 600, 1, 4000, 1, 4000, null, 0, 800, 600,
+    );
+
+    expect($result['compatible'])->toBeTrue()
+        ->and($result['aspectRatio'])->toBe('4:3')
+        ->and($result['deviation'])->toBe(0.0)
+        ->and($result['reference'])->toBe('base');
+});
+
 test('display validation rejects a ratio that normalizes to zero', function (): void {
     expect(fn () => ContentDimensionValidator::evaluateDisplayCompatibility(
         800,

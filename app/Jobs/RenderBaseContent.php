@@ -50,7 +50,7 @@ final class RenderBaseContent implements ShouldQueue
         } catch (BaseRenderSizeExceeded $exception) {
             DB::transaction(function () use ($problems): void {
                 $content = Content::query()->lockForUpdate()->find($this->contentId);
-                if ($content !== null && $content->base_render_request_id === $this->requestId) {
+                if ($content !== null && $content->finished_render_request_id === $this->requestId) {
                     $problems->record($this->contentId, true, $this->attempts());
                 }
             });
@@ -59,7 +59,7 @@ final class RenderBaseContent implements ShouldQueue
 
         DB::transaction(function () use ($renderer, $problems): void {
             $content = Content::query()->lockForUpdate()->find($this->contentId);
-            if ($content === null || $content->base_render_request_id !== $this->requestId) {
+            if ($content === null || $content->finished_render_request_id !== $this->requestId) {
                 return;
             }
             $problems->resolve($this->contentId);
@@ -80,9 +80,9 @@ final class RenderBaseContent implements ShouldQueue
     /** @param list<string>|null $warnings */
     private function setStatus(string $status, ?array $warnings = null): bool
     {
-        return Content::query()->whereKey($this->contentId)->where('base_render_request_id', $this->requestId)->update([
-            'base_render_status' => $status,
-            'base_render_warnings' => $warnings === null ? null : json_encode($warnings, JSON_THROW_ON_ERROR),
+        return Content::query()->whereKey($this->contentId)->where('finished_render_request_id', $this->requestId)->update([
+            'finished_render_status' => $status,
+            'finished_render_warnings' => $warnings === null ? null : json_encode($warnings, JSON_THROW_ON_ERROR),
         ]) > 0;
     }
 }

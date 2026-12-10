@@ -27,6 +27,9 @@ new class extends Component
     #[Locked]
     public ?int $expiresAt = null;
 
+    #[Locked]
+    public bool $isElevationChallenge = false;
+
     public bool $showElevationModal = false;
 
     #[Validate('required|digits:6', onUpdate: false)]
@@ -35,6 +38,17 @@ new class extends Component
     public function mount(ElevationService $elevationService): void
     {
         $this->refreshElevationStatus($elevationService);
+        $this->isElevationChallenge = request()->routeIs('elevation.confirm');
+
+        if ($this->isElevationChallenge) {
+            if ($this->isElevated) {
+                $this->redirect(redirect()->intended(route('dashboard'))->getTargetUrl(), navigate: true);
+
+                return;
+            }
+
+            $this->openElevationModal($elevationService);
+        }
     }
 
     #[On('two-factor-enabled')]
@@ -62,6 +76,7 @@ new class extends Component
         }
     }
 
+    #[On('request-elevation')]
     public function openElevationModal(ElevationService $elevationService): void
     {
         $user = Auth::user()?->fresh();
@@ -114,6 +129,10 @@ new class extends Component
         $this->refreshElevationStatus($elevationService);
 
         Flux::toast(variant: 'success', text: __('Elevation enabled for 30 minutes.'));
+
+        if ($this->isElevationChallenge) {
+            $this->redirect(redirect()->intended(route('dashboard'))->getTargetUrl(), navigate: true);
+        }
     }
 
     public function deactivate(ElevationService $elevationService): void
@@ -148,7 +167,11 @@ new class extends Component
 };
 ?>
 
-<div wire:poll.15s="refreshElevationStatus" class="contents">
+<div wire:poll.15s="refreshElevationStatus" class="contents" x-data x-init="const updateNavigation = () => window.dispatchEvent(new CustomEvent('elevation-status', {
+    detail: { active: $wire.isElevated }
+}));
+updateNavigation();
+$wire.$watch('isElevated', updateNavigation);">
     @if ($hasElevationPermission && $isElevated)
         <flux:sidebar.item icon="key" wire:click="deactivate"
             class="h-auto! py-1! text-red-600! dark:text-red-400! min-h-12">

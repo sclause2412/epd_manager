@@ -15,6 +15,7 @@ use App\Services\Images\ExternalImages;
 use App\Services\Rendering\Raster\RasterImage;
 use App\Services\Rendering\Raster\RasterPainter;
 use App\Support\ContentDimensionValidator;
+use App\Support\ContentPalette;
 use App\Support\LogicalColors;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\Log;
@@ -39,6 +40,9 @@ final class ContentLayoutRenderer
 
     private bool $missingImages = false;
 
+    /** @var array<string, array{left: int, right: int, top: int, bottom: int}> */
+    private array $textBoundsCache = [];
+
     public function __construct(
         private readonly RasterPainter $painter,
         private readonly ContentImages $contentImages,
@@ -56,9 +60,15 @@ final class ContentLayoutRenderer
         return $this->missingImages;
     }
 
+    public function resetTextBoundsCache(): void
+    {
+        $this->textBoundsCache = [];
+    }
+
     /**
      * @param  array<int, mixed>  $elements
      * @param  array<int, array{image: ?string, warning: ?string}>|null  $resolvedImages
+     * @param  array{int, int, int, int}|null  $region
      */
     public function render(
         array $elements,
@@ -71,13 +81,22 @@ final class ContentLayoutRenderer
         bool $showMissingImagePlaceholders = false,
         ?array $resolvedImages = null,
         bool $transparent = false,
+        ?array $region = null,
+        bool $reuseTextBounds = false,
     ): string {
+        if (! $reuseTextBounds) {
+            $this->resetTextBoundsCache();
+        }
         $this->imageWarnings = [];
         $this->missingImages = false;
         ContentDimensionValidator::validateBaseDimensions($width, $height);
         throw_unless(in_array($rotation, [0, 90, 180, 270], true), RuntimeException::class, 'Invalid content rotation.');
 
-        $canvas = $this->painter->canvas($width, $height, $transparent);
+        [$originX, $originY, $canvasWidth, $canvasHeight] = $region ?? [0, 0, $width, $height];
+        throw_if($originX < 0 || $originY < 0 || $canvasWidth < 1 || $canvasHeight < 1
+            || $originX + $canvasWidth > $width || $originY + $canvasHeight > $height
+            || ($region !== null && ($rotation !== 0 || $showElementBounds)), RuntimeException::class, 'Invalid content rendering region.');
+        $canvas = $this->painter->canvas($canvasWidth, $canvasHeight, $transparent);
 
         $renderedAt = now(config()->string('app.timezone'))->toImmutable();
         foreach ($elements as $index => $element) {
@@ -87,7 +106,7 @@ final class ContentLayoutRenderer
                 continue;
             }
 
-            $this->renderElement($canvas, $element, $renderedAt, $language, $contentId, $width, $height, $showMissingImagePlaceholders, $resolvedImages[$index] ?? null);
+            $this->renderElement($canvas, $element, $renderedAt, $language, $contentId, $width, $height, $showMissingImagePlaceholders, $resolvedImages[$index] ?? null, $originX, $originY);
         }
 
         if ($showElementBounds) {
@@ -111,6 +130,7 @@ final class ContentLayoutRenderer
     /** @param array<array-key, mixed> $element */
     public function displayBarcode(array $element, int $baseWidth, int $baseHeight, int $width, int $height, string $background = '#FFFFFF'): RasterImage
     {
+        $this->resetTextBoundsCache();
         $factor = min($width / $baseWidth, $height / $baseHeight);
         $elementWidth = max(1, (int) round($this->boundedInteger($element['width'] ?? 160, 1, 4000, 'element width') * $factor));
         $elementHeight = max(1, (int) round($this->boundedInteger($element['height'] ?? 48, 1, 4000, 'element height') * $factor));
@@ -291,8 +311,10 @@ final class ContentLayoutRenderer
         $quietZone = 4;
         $matrixSize = $matrix->getWidth();
         $totalModules = $matrixSize + ($quietZone * 2);
-        $size = min($layer->width(), $layer->height());
-        throw_unless($totalModules <= $size, RuntimeException::class, 'The QR code does not fit within its element.');
+        $availableSize = min($layer->width(), $layer->height());
+        $moduleSize = intdiv($availableSize, $totalModules);
+        throw_unless($moduleSize > 0, RuntimeException::class, 'The QR code does not fit within its element.');
+        $size = $moduleSize * $totalModules;
 
         $color = LogicalColors::toHex($this->stringValue(array_key_exists('color', $settings) ? $settings['color'] : '#000000', 'QR code color'));
         $inverted = array_key_exists('inverted', $settings) ? $settings['inverted'] : false;
@@ -488,8 +510,8 @@ final class ContentLayoutRenderer
         $fontPath = ManagedFontCatalog::path('cousine', false, false);
         $fontSize = 10 * $scale;
         do {
-            $digitBounds = $this->painter->textBounds('0123456789', $fontPath, $fontSize);
-            $bounds = $this->painter->textBounds($text, $fontPath, $fontSize);
+            $digitBounds = $this->textBounds('0123456789', $fontPath, $fontSize);
+            $bounds = $this->textBounds($text, $fontPath, $fontSize);
             if (8 * $scale >= $digitBounds['bottom'] - $digitBounds['top']
                 && 8 * $scale >= $bounds['bottom'] - $bounds['top']
                 && 50 * $scale >= $digitBounds['right'] - $digitBounds['left']) {
@@ -498,7 +520,7 @@ final class ContentLayoutRenderer
             $fontSize--;
         } while ($fontSize > 1);
 
-        $bounds = $this->painter->textBounds($text, $fontPath, $fontSize);
+        $bounds = $this->textBounds($text, $fontPath, $fontSize);
         // FreeType can paint edge pixels just outside the reported text bounds.
         $mask = $this->painter->canvas(max(1, $bounds['right'] - $bounds['left']) + 2, (8 * $scale) + 2, false);
         $this->painter->text($mask, $text, 1 - $bounds['left'], 1 - $bounds['top'], $fontPath, $fontSize, '#000000');
@@ -521,7 +543,7 @@ final class ContentLayoutRenderer
      * @param  array<array-key, mixed>  $element
      * @param  array{image: ?string, warning: ?string}|null  $resolvedImage
      */
-    private function renderElement(RasterImage $canvas, array $element, CarbonImmutable $renderedAt, string $language, ?string $contentId, int $contentWidth, int $contentHeight, bool $showMissingImagePlaceholders, ?array $resolvedImage): void
+    private function renderElement(RasterImage $canvas, array $element, CarbonImmutable $renderedAt, string $language, ?string $contentId, int $contentWidth, int $contentHeight, bool $showMissingImagePlaceholders, ?array $resolvedImage, int $originX, int $originY): void
     {
         $elementWidth = $this->boundedInteger($element['width'] ?? 160, 1, 4000, 'element width');
         $elementHeight = $this->boundedInteger($element['height'] ?? 48, 1, 4000, 'element height');
@@ -530,7 +552,9 @@ final class ContentLayoutRenderer
         $style = is_array($element['style'] ?? null) ? $element['style'] : [];
         $type = is_string($element['type'] ?? null) ? $element['type'] : 'text';
 
-        if ($type === 'shape') {
+        if (in_array($type, ContentPalette::PLACEHOLDER_TYPES, true)) {
+            $this->drawPlaceholder($layer, $type, $this->stringValue($element['placeholder_color'] ?? '#000000', 'placeholder color'));
+        } elseif ($type === 'shape') {
             $this->drawShape($layer, $settings);
         } elseif ($type === 'icon') {
             $this->drawIcon($layer, $settings, $style);
@@ -552,8 +576,28 @@ final class ContentLayoutRenderer
             $this->boundedNumber($element['y'] ?? 0, -4000, 4000, 'element y position'),
             is_string($element['anchor'] ?? null) ? $element['anchor'] : 'top-left',
             $this->boundedNumber($element['rotation'] ?? 0, -3600, 3600, 'element rotation'),
-            sharp: $type === 'barcode',
+            sharp: in_array($type, ['barcode', 'qr', 'image', ...ContentPalette::PLACEHOLDER_TYPES], true),
+            originX: $originX,
+            originY: $originY,
         );
+    }
+
+    private function drawPlaceholder(RasterImage $layer, string $type, string $background): void
+    {
+        $layer->insert($this->painter->checkerboard($layer->width(), $layer->height(), $background), 0, 0);
+        $title = $this->painter->bitmapText(ucfirst($type), '#FFFFFF', 2, true);
+        $subtitle = $this->painter->bitmapText('(not implemented)', '#FFFFFF', 2, true);
+        $width = max($title->width(), $subtitle->width()) + 4;
+        $height = $title->height() + $subtitle->height() + 4;
+        $text = $this->painter->canvas($width, $height, true);
+        $this->painter->shape($text, 'rectangle', $background, $background, 0, []);
+        $text->insert($title, intdiv($width - $title->width(), 2), 2);
+        $text->insert($subtitle, intdiv($width - $subtitle->width(), 2), $title->height() + 2);
+        $scale = min(1, $layer->width() / $width, $layer->height() / $height);
+        if ($scale < 1) {
+            $text->resizeNearest(max(1, (int) floor($width * $scale)), max(1, (int) floor($height * $scale)));
+        }
+        $layer->insert($text, intdiv($layer->width() - $text->width(), 2), intdiv($layer->height() - $text->height(), 2));
     }
 
     /**
@@ -606,6 +650,7 @@ final class ContentLayoutRenderer
         } elseif ($mode !== 'none') {
             throw new RuntimeException('Invalid image display mode.');
         }
+        $image = $this->binaryImage($image);
         $x = (int) round(($width - $image->width()) * $horizontal);
         $y = (int) round(($height - $image->height()) * $vertical);
         if ($x < 0 || $y < 0) {
@@ -614,6 +659,31 @@ final class ContentLayoutRenderer
             $y = max(0, $y);
         }
         $layer->insert($image, $x, $y);
+    }
+
+    private function binaryImage(RasterImage $image): RasterImage
+    {
+        $native = imagecreatefromstring($image->png());
+        throw_unless($native !== false, RuntimeException::class, 'The image transparency could not be decoded.');
+        if (! imageistruecolor($native)) {
+            throw_unless(imagepalettetotruecolor($native), RuntimeException::class, 'The image transparency could not be converted.');
+        }
+        throw_unless(imagealphablending($native, false) && imagesavealpha($native, true), RuntimeException::class, 'The image transparency could not be preserved.');
+        for ($y = 0; $y < $image->height(); $y++) {
+            for ($x = 0; $x < $image->width(); $x++) {
+                $pixel = imagecolorat($native, $x, $y);
+                throw_unless(is_int($pixel), RuntimeException::class, 'The image transparency could not be read.');
+                if ((($pixel >> 24) & 127) !== 127) {
+                    throw_unless(imagesetpixel($native, $x, $y, $pixel & 0xFFFFFF), RuntimeException::class, 'The image transparency could not be applied.');
+                }
+            }
+        }
+        ob_start();
+        $encoded = imagepng($native);
+        $png = ob_get_clean();
+        throw_unless($encoded && is_string($png), RuntimeException::class, 'The image transparency could not be encoded.');
+
+        return $this->painter->readBinary($png);
     }
 
     /**
@@ -831,12 +901,20 @@ final class ContentLayoutRenderer
         }
     }
 
-    /**
-     * @return array{left: int, right: int, top: int, bottom: int}
-     */
+    /** @return array{left: int, right: int, top: int, bottom: int} */
     private function textBounds(string $text, string $fontPath, int $fontSize): array
     {
-        return $this->painter->textBounds($text, $fontPath, $fontSize);
+        $key = $fontPath."\0".$fontSize."\0".$text;
+        if (isset($this->textBoundsCache[$key])) {
+            return $this->textBoundsCache[$key];
+        }
+
+        $bounds = $this->painter->textBounds($text, $fontPath, $fontSize);
+        if (count($this->textBoundsCache) < 4096) {
+            $this->textBoundsCache[$key] = $bounds;
+        }
+
+        return $bounds;
     }
 
     /**
@@ -858,10 +936,6 @@ final class ContentLayoutRenderer
         return match ($type) {
             'text' => $this->stringValue($settings['text'] ?? '', 'text content'),
             'datetime' => $this->dateTimeElementText($settings, $renderedAt, $language),
-            'news' => $this->stringValue($settings['source'] ?? 'News', 'news source'),
-            'weather' => $this->stringValue($settings['location'] ?? 'Weather', 'weather location'),
-            'calendar' => $this->stringValue($settings['source'] ?? 'Calendar', 'calendar source'),
-            'chart' => $this->stringValue($settings['chart_type'] ?? 'Chart', 'chart type'),
             default => ucfirst($type),
         };
     }
@@ -968,6 +1042,8 @@ final class ContentLayoutRenderer
         string $anchor,
         float $rotation,
         bool $sharp = false,
+        int $originX = 0,
+        int $originY = 0,
     ): void {
         [$anchorX, $anchorY] = self::ANCHORS[$anchor] ?? self::ANCHORS['top-left'];
         $normalizedRotation = fmod($rotation, 360);
@@ -989,7 +1065,7 @@ final class ContentLayoutRenderer
             $top = $y - ($layer->height() / 2) - $rotatedAnchorY;
         }
 
-        $canvas->insert($layer, (int) round($left), (int) round($top));
+        $canvas->insert($layer, (int) round($left) - $originX, (int) round($top) - $originY);
     }
 
     private function boundedInteger(mixed $value, int $minimum, int $maximum, string $label): int

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Services\Epd2;
 
+use App\Exceptions\DisplayRenderSizeExceeded;
 use App\Services\Rendering\Raster\RasterImage;
 use RuntimeException;
 
@@ -16,11 +17,16 @@ final class Epd2Encoder
      */
     public function encode(RasterImage $image, int $planeCount, callable $planeForColor, int $rotation = 0, int $version = 1): string
     {
-        return match ($version) {
-            1 => $this->encodeV1($image, $planeCount, $planeForColor, $rotation),
-            2 => $this->encodeV2($image, $planeCount, $planeForColor, $rotation),
-            default => throw new RuntimeException('Invalid EPD2 format version.'),
-        };
+        throw_unless(in_array($version, [1, 2], true), RuntimeException::class, 'Invalid EPD2 format version.');
+
+        return $this->encodeCoordinates(
+            $image->width(),
+            $image->height(),
+            $planeCount,
+            static fn (int $x, int $y): ?int => $planeForColor($image->rgb($x, $y), $x, $y),
+            $rotation,
+            $version,
+        );
     }
 
     /**
@@ -28,37 +34,7 @@ final class Epd2Encoder
      */
     public function encodeV1(RasterImage $image, int $planeCount, callable $planeForColor, int $rotation = 0): string
     {
-        $width = $image->width();
-        $height = $image->height();
-        throw_if($width < 1 || $height < 1 || $width > 65535 || $height > 65535, RuntimeException::class, 'Invalid EPD2 dimensions.');
-        throw_if($planeCount < 1 || $planeCount > 255, RuntimeException::class, 'Invalid EPD2 color count.');
-        throw_unless(in_array($rotation, [0, 90, 180, 270], true), RuntimeException::class, 'Invalid EPD2 rotation.');
-
-        $outputWidth = in_array($rotation, [90, 270], true) ? $height : $width;
-        $outputHeight = in_array($rotation, [90, 270], true) ? $width : $height;
-        $planeSize = ImageProcessor::planeSize($width, $height);
-        $size = ImageProcessor::totalSize($width, $height, $planeCount);
-        throw_if($size > self::MAX_BYTES, RuntimeException::class, 'The EPD2 output exceeds the 50 MB limit.');
-        $planes = array_fill(0, $planeCount, str_repeat("\0", $planeSize));
-
-        for ($index = 0; $index < $width * $height; $index++) {
-            $outputX = $index % $outputWidth;
-            $outputY = intdiv($index, $outputWidth);
-            [$x, $y] = match ($rotation) {
-                0 => [$outputX, $outputY],
-                90 => [$width - 1 - $outputY, $outputX],
-                180 => [$width - 1 - $outputX, $height - 1 - $outputY],
-                270 => [$outputY, $height - 1 - $outputX],
-            };
-            $plane = $planeForColor($image->rgb($x, $y), $x, $y);
-            if ($plane === null) {
-                continue;
-            }
-            throw_if($plane < 0 || $plane >= $planeCount, RuntimeException::class, 'Invalid EPD2 color plane.');
-            $this->setPixel($planes[$plane], $index);
-        }
-
-        return pack('nnC', $outputWidth, $outputHeight, $planeCount).implode('', $planes);
+        return $this->encode($image, $planeCount, $planeForColor, $rotation);
     }
 
     /**
@@ -66,8 +42,15 @@ final class Epd2Encoder
      */
     public function encodeV2(RasterImage $image, int $planeCount, callable $planeForColor, int $rotation = 0): string
     {
-        $width = $image->width();
-        $height = $image->height();
+        return $this->encode($image, $planeCount, $planeForColor, $rotation, 2);
+    }
+
+    /**
+     * @param  callable(int, int): ?int  $planeForPixel
+     */
+    public function encodeCoordinates(int $width, int $height, int $planeCount, callable $planeForPixel, int $rotation = 0, int $version = 1): string
+    {
+        throw_unless(in_array($version, [1, 2], true), RuntimeException::class, 'Invalid EPD2 format version.');
         throw_if($width < 1 || $height < 1 || $width > 65535 || $height > 65535, RuntimeException::class, 'Invalid EPD2 dimensions.');
         throw_if($planeCount < 1 || $planeCount > 255, RuntimeException::class, 'Invalid EPD2 color count.');
         throw_unless(in_array($rotation, [0, 90, 180, 270], true), RuntimeException::class, 'Invalid EPD2 rotation.');
@@ -75,6 +58,9 @@ final class Epd2Encoder
         $outputWidth = in_array($rotation, [90, 270], true) ? $height : $width;
         $outputHeight = in_array($rotation, [90, 270], true) ? $width : $height;
         $planeSize = ImageProcessor::planeSize($outputWidth, $outputHeight);
+        if ($version === 1) {
+            throw_if(ImageProcessor::totalSize($width, $height, $planeCount) > self::MAX_BYTES, RuntimeException::class, 'The EPD2 output exceeds the 50 MB limit.');
+        }
         $planes = array_fill(0, $planeCount, str_repeat("\0", $planeSize));
 
         for ($index = 0; $index < $outputWidth * $outputHeight; $index++) {
@@ -86,12 +72,16 @@ final class Epd2Encoder
                 180 => [$width - 1 - $outputX, $height - 1 - $outputY],
                 270 => [$outputY, $height - 1 - $outputX],
             };
-            $plane = $planeForColor($image->rgb($x, $y), $x, $y);
+            $plane = $planeForPixel($x, $y);
             if ($plane === null) {
                 continue;
             }
             throw_if($plane < 0 || $plane >= $planeCount, RuntimeException::class, 'Invalid EPD2 color plane.');
             $this->setPixel($planes[$plane], $index);
+        }
+
+        if ($version === 1) {
+            return pack('nnC', $outputWidth, $outputHeight, $planeCount).implode('', $planes);
         }
 
         $header = 'EPD2'.chr(2).pack('nn', $outputWidth, $outputHeight).chr($planeCount);
@@ -102,7 +92,7 @@ final class Epd2Encoder
             $records .= pack('N', strlen($payload)).$payload;
         }
         $binary = $header.$records;
-        throw_if(strlen($binary) > self::MAX_BYTES, RuntimeException::class, 'The EPD2 output exceeds the 50 MB limit.');
+        throw_if(strlen($binary) > self::MAX_BYTES, DisplayRenderSizeExceeded::class, 'The EPD2 output exceeds the 50 MB limit.');
 
         return $binary;
     }

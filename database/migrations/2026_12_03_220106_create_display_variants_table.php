@@ -13,11 +13,12 @@ return new class extends Migration
         Schema::create('display_variants', function (Blueprint $table): void {
             $table->string('id', 64)->primary();
             $table->foreignUlid('content_id')->constrained()->cascadeOnDelete();
-            $table->string('response_id', 64)->unique();
+            $table->string('response_id', 64)->index();
             $table->string('body_hash', 64);
             $table->string('path');
             $table->unsignedInteger('width');
             $table->unsignedInteger('height');
+            $table->unsignedTinyInteger('version')->default(1);
             $table->unsignedInteger('size');
             $table->timestamp('last_accessed_at')->index();
         });

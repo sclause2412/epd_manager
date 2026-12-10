@@ -1,6 +1,6 @@
 # AI Instructions --- E-Paper Content Management Platform
 
-> **Status:** Approved project specification\
+> **Status:** Approved project specification.\
 > **Purpose:** This document is the authoritative set of product,
 > architecture, security, implementation, and acceptance requirements
 > for the project. Follow it before making implementation decisions.
@@ -128,6 +128,10 @@
     Firefox, and Safari.
 -   Meet WCAG 2.2 AA.
 -   Support Light, Dark, and System appearance.
+-   Use Lucide icons throughout the UI, including icons supplied by Flux
+    component props or rendered internally by Flux components. Import
+    Lucide icons with `artisan flux:icon`. If a Heroicon has no Lucide
+    icon with the same name, use an equivalent Lucide icon instead.
 -   Use the starter kit's navigation and page structure as the
     foundation. Remove irrelevant starter-kit demo links and content. Do
     not create a disconnected second navigation system.
@@ -150,12 +154,12 @@ Each content must support, at minimum:
 -   Optional administrative description, maximum 2,000 characters; not
     rendered onto the e-paper.
 -   Active/inactive status.
--   Logical base width and height in integer pixels.
--   Allowed display width range and allowed display height range.
--   Optional allowed aspect ratio and percentage tolerance.
+-   Fixed unrotated width and height in integer pixels.
+-   Fixed selection of colors from the global palette, configured
+    directly on the content. White is always available in addition.
 -   Content rotation: 0°, 90°, 180°, or 270°.
--   Live or scheduled rendering mode and schedule interval where
-    applicable.
+-   Live or scheduled rendering mode and schedule interval in minutes
+    where applicable.
 -   Content language setting.
 -   Per-element dithering settings.
 -   Data-source configuration.
@@ -164,7 +168,7 @@ Each content must support, at minimum:
 -   Assigned users.
 -   Assigned display API keys.
 -   Tags.
--   Base-render, preview, cache, hash, and error metadata.
+-   Finished-render, preview, cache, hash, and error metadata.
 
 ### Names and descriptions
 
@@ -177,49 +181,45 @@ Each content must support, at minimum:
 -   The optional description is for administration only and must not be
     rendered.
 
-### Dimensions and allowed display sizes
+### Dimensions and display compatibility
 
--   Base width and height must be positive integer pixel values.
+-   Content width and height must be positive integer pixel values.
 -   Maximum logical content dimensions: 4000 × 4000 pixels.
 -   Validate resource limits server-side.
--   At creation, allowed display width defaults to exactly the base
-    width (`min = max`); allowed display height defaults to exactly the
-    base height.
--   Allow exactly one minimum/maximum range for width and one
-    minimum/maximum range for height. Do not implement multiple ranges
-    or an explicit list of permitted resolutions.
--   Optionally constrain display aspect ratio, e.g. `4:3` or `16:9`,
-    with an optional percentage tolerance. A tolerance of 0 means exact.
--   Accept ratios as fractions (`4:3`) or decimal values (`1.3333`);
-    normalize internally and display a friendly fraction when
-    recognizable.
--   Width range, height range, and optional aspect-ratio constraint all
-    apply together.
 -   For compatibility, transform the physical display dimensions into
     the unrotated content orientation. At 90° or 270°, exchange width
-    and height before applying the allowed ranges and aspect constraint.
+    and height. Both dimensions must exactly match the content.
 -   Maximum display dimensions: 4000 × 4000 pixels, portrait or
     landscape.
--   Display scaling is always proportional and centered. Never stretch,
-    distort, or crop. If aspect ratios differ, leave blank margins.
--   Margin/background areas use the background color from the display
-    profile. In the final EPD transfer representation, the background is
-    not transmitted as a filled color.
+-   Each content color must have a matching requested display color plane,
+    matched by normalized protocol name. The content color selection has
+    no meaningful order; use the display's requested plane order for output.
+    Additional requested display planes are allowed and must remain empty.
+    White is implicit and is not a content color plane.
+-   Reject incompatible dimensions or missing content colors using the
+    protocol-compliant error response. Do not scale, stretch, crop, or add
+    margins to adapt the complete content to a display.
+-   The content background is always white. White is implicit in the EPD2
+    transfer and remains selectable for elements in addition to the
+    content's selected colors.
+-   Element-level image resizing, fitting and cropping remain supported.
+-   No compatibility migration for existing development content is
+    required; there is no production installation to preserve.
 
 ### Rotation semantics --- important
 
-The configured base dimensions define the unrotated editor surface and
-base rendering. Content rotation changes the pixel order and dimensions
+The configured dimensions define the unrotated editor surface and
+finished rendering. Content rotation changes the pixel order and dimensions
 of the final EPD2 transfer, not the editor or rendered previews.
 
-Example: - Content base dimensions: 480 × 800. - Content rotation: 90°.
-- The editor work surface, base rendering and display simulation are
+Example: - Content dimensions: 480 × 800. - Content rotation: 90°.
+- The editor work surface and finished rendering are
 480 × 800, with text readable in portrait orientation. - The EPD2
 transfer is 800 × 480, for a landscape display that is physically
 turned. - At 0°, an 800 × 480 display is not compatible with an exact
 480 × 800 content; at 90°, it is compatible.
 
-Rules: - The editor working surface uses the configured base dimensions
+Rules: - The editor working surface uses the configured content dimensions
 and unrotated coordinates. Do not add a toggle that changes the working
 coordinate system. - Editor, final and overview previews show the
 unrotated content. - Show a
@@ -247,7 +247,8 @@ for all rotations.
 
 ### Content creation defaults
 
--   Creation requires only name, base width, and base height.
+-   Creation requires name, width, height, and the content colors
+    selected from the global palette.
 -   New content defaults: Active, Live rendering, rotation 0°, and English
     language. Element dithering defaults are specified in section 12.
 -   Additional settings may be configured after creation.
@@ -262,11 +263,11 @@ and element configuration. - Copy content settings and data-source
 configuration. - Copy content-specific uploaded image files into the new
 content's own asset context. Do not share mutable content-owned assets
 across the two contents. - Do not copy assigned users, API-key
-assignments, cached data, generated previews, base renders, hashes, EPD
+assignments, cached data, generated previews, finished renders, hashes, EPD
 variants, or other derived outputs. - The new content receives the
 normal creation defaults/creator assignment behavior, with copied
 settings where the duplication flow explicitly retains them. - Allow the
-user to choose new target base width and height and one of: 1. Center
+user to choose new target width and height and one of: 1. Center
 without scaling: keep element positions/sizes and center the original
 composition. 2. Proportional scaling: preserve aspect ratio and scale
 positions, gaps, fonts, and element sizes proportionally; center the
@@ -328,7 +329,7 @@ later removed, the previous permission combination remains.
 
 **Admin** - Full application access. - Can access all contents,
 including inactive and orphaned contents. - Can manage users,
-permissions, global settings, display profiles, logical colors, API
+permissions, global settings, logical colors, API
 keys, external source administration, rendering/cache administration,
 and audit logs. - Can create, edit, and delete all contents.
 
@@ -556,12 +557,12 @@ review/reset.
 Critical actions requiring Elevation plus separate confirmation: -
 Disable/delete another user. - Grant/revoke Admin or change another
 user's permissions. - Delete/disable/revoke a display API key. - Reset
-another user's MFA. - Change display profiles or global settings. -
+another user's MFA. - Change global settings. -
 Clear all render caches or all external-data caches. - Bulk operations
 such as retrying all failed render jobs. - Approve/reject account
 migration. - Approve/reject MFA recovery. - Permanently delete contents
 is **not** an Elevation-required action; it requires explicit
-confirmation only. - Delete saved base renderings. - Terminate another
+confirmation only. - Delete saved finished renderings. - Terminate another
 user's sessions. - Cancel a critical queued job when safe.
 
 ### Queued critical jobs
@@ -684,7 +685,7 @@ user's sessions. - Cancel a critical queued job when safe.
 -   Any placeholder system must use a fixed allow-list; never evaluate
     arbitrary code.
 -   If other approved dynamic placeholders are supported in an element
-    type, resolve them before base rendering and include resolved data
+    type, resolve them before rendering and include resolved data
     in cache identity.
 
 ### Unsaved changes and concurrency
@@ -714,13 +715,27 @@ user's sessions. - Cancel a critical queued job when safe.
     -   Copy own unsaved changes.
     -   Save as New if the user has Create permission.
 -   Save as New creates an independent content using the ordinary
-    creation/duplication rules and permissions.
+    creation/duplication rules and permissions. In the editor it is
+    available only in the dialog shown after a save conflict.
 
 ### Preview/save contract
 
--   Preview is generated only when user explicitly presses Preview.
+-   The editor offers three explicit actions in the same view: Preview,
+    Preview with border, and Display Preview. Do not generate previews
+    automatically.
+-   Preview and Preview with border show the layout in true color without
+    display-palette reduction, respectively without and with element
+    borders. Display Preview simulates the finished display image using the
+    content's fixed palette and dithering, including QR/barcodes, without
+    navigating to another page.
+-   All three previews are rendered at the content's final, unrotated
+    resolution and may be displayed smaller in the browser. Clicking a
+    preview opens it at its original pixel size in a modal dialog.
+-   Previews use the editor's current inputs, including unsaved edits;
+    they do not publish a saved render or display transfer.
 -   If no relevant editor or external-data changes occurred since a
-    successful preview, reuse it.
+    successful preview of the requested kind, reuse it. True-color,
+    bordered, and display previews are not interchangeable.
 -   If relevant editor changes occurred, the old preview is stale;
     require a new explicit preview to display the updated layout.
 -   External data may use last-good/stale fallback and show a simple
@@ -730,7 +745,7 @@ user's sessions. - Cancel a critical queued job when safe.
     successful preview.
 -   Do not perform extra data-fingerprint revalidation at save time.
 -   Preview may show QR/barcode readability warnings.
--   No automatic preview generation.
+-   No automatic generation of editor previews.
 
 ## 10. Content elements and formatting
 
@@ -743,18 +758,22 @@ Charts (bar, line, pie).
 
 Support: - Font family, size, color. - Bold and italic. - Horizontal and
 vertical alignment. - Line/character spacing. - Wrapping and optional
-maximum lines. - Arbitrary HEX text color or logical display color. -
-Logical colors are a convenience, not a restriction. Arbitrary HEX
-colors are allowed even when the display palette does not contain them;
-color reduction approximates them. - If a logical color is selected, use
-the exact reference HEX from the central logical color table.
+maximum lines. - Text color is selected from the content's assigned
+colors or white. - Resolve selected colors using the central logical
+color table. Do not allow arbitrary element HEX colors.
 
 ### Images and uploads
 
 -   Accept all static image formats supported by the selected
     image-processing driver.
 
--   Normalize internally to PNG RGB/RGBA; preserve transparency.
+-   Normalize internally to PNG RGB/RGBA. Retain the source image data
+    before element-specific color reduction so subsequent element resizing
+    and dithering do not use already reduced pixels.
+-   When rendering an image element, use binary transparency: a fully
+    transparent source pixel is transparent; any pixel with less than
+    100% transparency is fully opaque. Do not alpha-blend partial
+    transparency into the content.
 
 -   Do not restrict source uploads to PNG.
 
@@ -803,35 +822,33 @@ the exact reference HEX from the central logical color table.
     stars, rounded corners/ends, line width, rotation, and antialiasing.
 -   Gradients: linear or radial, exactly start and end color (no
     multiple stops), with configurable direction/center.
--   Gradient colors can be HEX or logical.
--   Per-element transparency/opacity; alpha composite onto background
-    before palette reduction.
--   Optional per-element shadows: color (HEX or logical), opacity, X/Y
-    offset, blur.
+-   Gradient endpoint colors are selected from the content's colors or
+    white; intermediate gradient colors are reduced to that palette.
+-   Transparency is binary: pixels are either fully transparent or fully
+    opaque. Do not offer intermediate element opacity.
+-   Optional per-element shadows: content color or white, X/Y offset,
+    blur, and binary transparency.
 -   No SVG rendering implementation initially. Do not introduce parallel
     SVG and raster rendering systems.
 -   Antialiasing configurable per element with type defaults.
     Pixel-perfect elements may disable it; QR/barcodes remain sharp.
--   Render at exact base resolution; a one-pixel line should remain one
+-   Render at exact content resolution; a one-pixel line should remain one
     pixel. Do not globally supersample/downsample.
 
 ### QR codes and barcodes
 
--   Render separately from normal content.
--   Normal content is rendered, scaled, palette-reduced and dithered
-    in content orientation first; QR/barcodes are then placed at the
-    final display resolution in that orientation. Rotation occurs only
-    when encoding the EPD2 transfer.
--   Generate at actual display resolution with sharp modules/bars and
-    integer module sizes.
+-   Render directly onto the content at its fixed resolution in element
+    order, alongside normal elements. Do not require a separate code-free
+    base image or a later code-composition pass.
+-   Generate sharp modules/bars with integer module sizes. Content
+    rotation occurs only when encoding the EPD2 transfer.
 -   Maximize code size within its configured element area while
     maintaining readability and aspect ratio.
 -   No interpolation and no dithering inside codes.
--   QR codes support an arbitrary HEX or logical color and an inverted
+-   QR codes support a content color or white and an inverted
     mode that swaps the code color with the white background, including
     the quiet zone. Warn users to check contrast and scanner readability.
--   Map source code/background colors to the nearest available display
-    color using perceptual color distance (CIELAB Delta E).
+-   Draw code and background colors from the content palette and white.
 -   Preserve the original element front/back ordering relative to normal
     elements.
 -   Standard element properties apply: position, anchor, size, arbitrary
@@ -878,94 +895,129 @@ the exact reference HEX from the central logical color table.
 -   Keep the display HTTP protocol synchronous: a cache miss does not become
     a queue-only request or introduce a new pending response.
 -   A display calculation freezes its effective content settings, resolved
-    data and layer snapshot at calculation start (stand X). Subsequent layout
-    or rendering-setting edits do not abort that calculation.
+    data and element configuration at calculation start (stand X).
+    Subsequent layout or rendering-setting edits do not abort that calculation.
 -   Finish and serve X under its own immutable hash. Never overwrite newer
-    content metadata, a newer successful base render, or a newer variant with X.
-    New requests use the newer saved stand; scheduled content retains its
-    normal last-successful-base behavior.
+    content metadata, a newer successful render, or a newer variant with X.
+    New requests use the newer saved stand, except for the last-good
+    fallback after a rendering failure specified below; scheduled
+    content retains its normal last-successful-render behavior.
 -   Completed response IDs, including late completions for older snapshots,
-    remain fetchable until normal inactivity expiry. A new base render changes
+    remain fetchable until normal inactivity expiry. A new render changes
     the variant identity rather than deleting previously issued transfers.
     Deactivation and deletion still invalidate all variants immediately and
     prohibit publication or delivery of in-flight results.
 
 ### Rendering stages
 
-Keep these concepts separate: 1. Resolve layout and data. 2. Render the
-original/base content at exact logical base resolution. 3. On display
-request, transform the display dimensions into content orientation and
-scale proportionally and center within those dimensions. 4. Convert
-colors to the display palette. 5. Apply configured dithering. 6. Insert
-QR/barcodes at that unrotated display resolution. 7. Encode the pixels
-in the rotated order and physical dimensions in protocol-compatible EPD
-output. 8. Store/cache/deliver.
+1.  Resolve layout and data against the content's fixed dimensions and
+    palette.
+2.  Render elements in their front/back order directly at content
+    resolution. Reduce and dither applicable elements against the
+    content palette as they are placed; draw QR/barcodes sharply without
+    dithering. Use binary transparency.
+3.  Store/cache the finished unrotated content image, including codes.
+4.  On a display request, validate the fixed content dimensions and
+    required color names. Map content colors to requested planes as specified
+    in section 3; encode the finished pixels in rotated order and the
+    requested protocol plane order and format, leaving extra planes empty.
+5.  Store/cache/deliver the EPD output.
 
-Important distinction: - Admin/Edit manual render requests render **only
-the original/base content** at exact base resolution, with data
-resolved. - They do not pre-generate rotations, scaling, palette
-conversion, dithering, or display-specific EPD output. - Those
-downstream operations happen on demand when a display requests the
-content. - Edit users can simulate a display in the editor using an
-Admin-created display profile. Simulation runs the same downstream
-pipeline as a real display request.
+Do not generate a separate true-color or code-free base image, scale the
+complete content, reduce the entire content to a display palette, or
+perform a separate final code-composition pass. Element-level image
+scaling and cropping remain supported.
+
+Manual rendering by an administrator creates the finished
+unrotated content image. Scheduled rendering likewise creates the
+finished image. EPD2 transfers are generated only on display requests,
+not pre-generated after manual or scheduled rendering.
 
 ### Effective-change rule
 
 -   Render only when effective data/output changes.
 -   Do not render blindly on every display request or every scheduler
     tick.
--   The shared content hash identifies the final base-rendered image,
-    content rotation, and the relevant separately rendered QR/barcode
-    data and placement. A change to any of these invalidates derived output.
+-   The shared content hash identifies the finished rendered pixels,
+    fixed dimensions and palette, and content rotation. A change to these
+    inputs selects new derived output.
 -   Library/font version changes do not force rebuild by themselves. If
     the resulting rendered image differs, the new output hash changes
     naturally.
--   Data-source cache, base-render cache, derived display variants, and
+-   Data-source cache, finished-render cache, encoded display variants, and
     final EPD outputs may be separate cache layers.
 -   Cache identity must account for relevant layout/configuration,
-    resolved data, dimensions, rotation, display profile/palette,
-    scaling, dithering, output format, and other rendering inputs as
-    appropriate.
+    resolved data, dimensions, rotation, content palette, element
+    settings and dithering, requested color-plane mapping and order,
+    output format/version, and other rendering inputs as appropriate.
 -   Reuse identical variants across displays when all effective inputs
     match.
 -   Use locks and idempotent operations, including queued jobs, to
     prevent duplicate concurrent generation.
+-   On a display request, determine freshness under the content's live or
+    scheduled rendering mode before using a cached result. In live mode,
+    check effective inputs and rerender when they have changed. In
+    scheduled mode, use the last successful render until its scheduled
+    update is due; if no render exists, render on the request.
+-   If a finished rendering is missing or stale under these rules, render
+    it and generate the requested EPD2 transfer. If the finished render
+    is valid but the requested EPD2 transfer is missing or stale, encode
+    the existing render without rerendering it. Do not serve a stale
+    transfer as current unless the render-failure fallback below applies;
+    already issued immutable transfers remain accessible according to the
+    lifecycle below.
+-   If content rendering fails on a display request, immediately use the
+    last successful finished render when it is compatible with the
+    request's dimensions and colors. Before delivery, validate the selected
+    finished render against the request using the render's own dimensions,
+    rotation and palette. If no compatible finished render is
+    available, return HTTP 404.
+-   Reuse the fallback render's matching EPD2 transfer or encode it using
+    that render's own dimensions, palette and rotation and the requested
+    plane order and format.
+-   Log and handle the rendering failure and its retries/notifications
+    even when fallback succeeds; do not add a separate log entry for
+    fallback delivery. Do not mark the failed inputs as
+    successfully rendered or replace newer metadata with the fallback;
+    later requests and scheduled work must still be able to retry.
+-   If only the requested color-plane order differs, reuse the finished
+    render and generate or reuse the EPD2 transfer for that order. Do not
+    rerender or redither the content.
 
 ### Hash behavior --- authoritative
 
--   Generate one internal shared content hash from the original/base
-    content rendering, content rotation, and the relevant data and
-    placement of QR/barcodes rendered separately at display resolution.
-    Use it for cache identity and invalidation, not as the API image hash.
+-   Generate one internal shared content hash from the finished content
+    pixels, dimensions, palette and rotation. Codes are included in those
+    pixels; a code change that changes pixels changes the hash. Use this
+    hash for cache identity, not as the API image hash.
 -   The API image hash is SHA-256 of the complete EPD2 transfer body,
     including its header, as required by the display protocol. Different
     display variants can therefore have different API image hashes.
 -   `response_id` is the same SHA-256 body hash returned as the API image
     hash. Store byte-identical EPD2 bodies once and let content-specific
     display variants reference the shared file.
--   If a new base render succeeds and its image, rotation or relevant
-    QR/barcode data and placement differ, use its new shared hash for new
+-   If a new render succeeds and its finished pixels, dimensions, palette
+    or rotation differ, use its new shared hash for new
     variants. Retain already issued immutable transfers and in-flight older
     snapshot results until their normal inactivity expiry.
--   If base rendering fails, retain the previous successful base
+-   If rendering fails, retain the previous successful finished
     rendering and all its derived variants.
 -   Implement the internal cache and hash rules independently of the
     example backend while preserving the required display-facing hash.
 
 ### Derived cache lifecycle
 
--   When a successful new base render changes the shared content hash, new
+-   When a successful new render changes the shared content hash, new
     requests select variants by the new hash. Existing immutable variants
     expire normally rather than being deleted on this change. Delete an
     EPD2 file only after no variants reference it.
--   On failed new base render, keep last-good base output and all
+-   On failed new render, keep last-good finished output and all
     derived variants.
 -   On content deactivation, delete derived display variants and EPD
     files. Retain originals, necessary config/data, and last successful
     content overview preview. Retain other files only if necessary to
     rerender.
--   Reactivation does not mass-prebuild; base render and display
+-   Reactivation does not mass-prebuild; finished render and display
     variants are created on demand.
 -   Last successful overview preview remains while inactive.
 -   Display variants/EPD files expire after 10 days without access.
@@ -979,41 +1031,34 @@ pipeline as a real display request.
     protocol-compliant temporary error, allowing the display to retry.
     A waiting request timing out must not cancel the generation.
 -   Variant failures use central queue/retry system. After retries
-    exhausted, log and notify under global error rules; keep base
+    exhausted, log and notify under global error rules; keep the finished
     rendering.
 -   Queued display-triggered work, including retries, receives High
     queue priority.
--   No additional server-side retry/cooldown; displays themselves wait
-    one hour after five failed attempts.
+-   Add no server-side retry/cooldown; displays themselves wait one hour
+    after five failed attempts.
 
 ### Manual rendering and preview
 
--   Manual render is available to Admin and Edit users with access, but
-    only creates the base rendering.
--   Editor preview is an explicit user action and follows preview/save
-    contract in section 9.
--   Final preview exposes five independently collapsible sections:
-    original/final preview, code-free base rendering, display resize,
-    palette reduction/dithering, and final display composition.
-    All sections start expanded; visibility changes persist only in
-    the current session.
--   Display simulation selects exactly one Admin-created profile and
-    runs only on explicit user action. Use frozen resolved inputs from
-    the current preview, including unsaved edits, without publishing
-    saved base renders or display transfers.
--   Overview preview is a separate server-side cached, unrotated
-    composition of the last successful base render and its separately
-    rendered QR/barcodes. The base render itself remains free of
-    QR/barcodes and is used by the display pipeline, not replaced by
-    this preview composition.
--   Overview preview is updated only after successful render.
-    Running/failed renders retain previous good preview.
+-   Manual render is an administrator operation, available alongside cache
+    and other administration operations rather than on normal content pages.
+    It creates the finished content rendering.
+-   The three editor previews follow the preview/save contract in section 9.
+    Display Preview uses the same content rendering behavior as display output,
+    with frozen resolved inputs. Do not offer separate pipeline-stage
+    previews.
+-   Saving a layout generates an independent overview preview using normal
+    unrotated display rendering, including QR/barcodes. Scale the result
+    proportionally to at most 100 × 100 pixels; interpolated colors are allowed.
+    Store only the reduced image for the overview, never for display output.
+-   The overview preview changes only when the layout is saved. An unsuccessful
+    preview generation retains the previous overview preview.
 -   Tiles use contain/fit without distortion, same tile dimensions, and
     neutral background/placeholder if no preview exists.
 
 ### Output size and failure
 
--   Maximum base-render file size: 50 MB.
+-   Maximum finished-render file size: 50 MB.
 -   Maximum final EPD output file size: 50 MB.
 -   If exceeded, abort in a controlled manner; do not silently crop,
     reduce quality, or change settings.
@@ -1048,40 +1093,48 @@ pipeline as a real display request.
 -   GD tests are mandatory.
 -   Do not use a tolerance that hides regressions.
 
-## 12. Display profiles and logical colors
+## 12. Content colors and logical colors
 
-### Display profiles
+### Content palette
 
--   Admin-only management.
--   Fields: width, height, ordered list of supported logical color names.
--   Profiles may select logical colors only, not arbitrary HEX values.
-    Resolve their HEX values through the shared logical color definitions.
--   First color is background; remaining colors are content colors.
--   Validate logical color names against the shared supported colors.
--   Number and order of colors matter; no artificial maximum, but warn
-    about unusually large palettes.
--   Duplicate profiles with same dimensions and same ordered palette are
-    forbidden.
--   Profiles are used for editor simulation; no profile-to-API-key
-    assignment.
--   Rotation and scaling are content settings; dithering is configured
-    per element, not per display profile.
+-   Assign a selection of non-white logical colors from the
+    global table to each content. White is always available separately
+    and is the fixed content background. The selection has at least one
+    distinct color and fits the EPD2 limit of 255 color planes.
+-   Element color selectors offer only the content's assigned colors and
+    white. Do not offer arbitrary HEX colors or other global colors that
+    have not been assigned to the content.
+-   Resolve selected colors through the global table. Changes to a global
+    color definition must be reflected in subsequent render/cache
+    identities and output.
+-   Preserve logical color identity through rendering and encoding even
+    if two global colors have identical reference HEX values.
 
 ### Logical color table
 
 -   Admin-only.
 -   Each logical color has protocol code/name and reference HEX.
 -   Protocol code/name must match the protocol string exactly.
--   Colors cannot be deleted or deactivated.
+-   Admins can add logical colors manually with a protocol name and reference
+    HEX.
+-   Admins can delete logical colors only if no content uses them. White
+    cannot be deleted or renamed to another logical color. Colors cannot be
+    deactivated.
+-   The logical-color deletion view lists contents to which the color is
+    assigned and links to their settings. A color cannot be removed from a
+    content while its elements reference it.
 -   Renaming code/name requires a warning; no aliases.
--   HEX may be changed at any time.
+-   Reference HEX values may be changed at any time, except that white
+    remains `#FFFFFF` as required for the fixed white background.
 -   Normalize incoming code/name by trimming and lowercase matching as
     already specified for protocol behavior; do not alter the protocol
     string itself.
--   Unknown display colors are treated as an empty/ignored channel while
-    other recognized channels are processed in protocol order.
--   Log unknown color with API key, content, timestamp, and value;
-    deduplicate repeated log events within a reasonable window.
+-   Unknown extra display color names do not by themselves make an otherwise
+    compatible request unsuitable; their planes remain empty. A missing
+    content color makes the request incompatible.
+-   Log unknown color with non-secret API key identity, content,
+    timestamp, and value; deduplicate repeated log events within a
+    reasonable window. Never log the full key.
 -   Admin dashboard includes an Unknown Display Colors view with value,
     keys, contents, first/last occurrence, and count.
 -   Admin can add an unknown color to the logical table with HEX. No
@@ -1089,10 +1142,11 @@ pipeline as a real display request.
 
 ### Palette conversion and dithering
 
--   User may choose arbitrary HEX or logical colors per element.
--   Logical color uses exact central reference HEX.
--   Normal content colors reduce using CIELAB and Delta E 2000 for
-    perceptual nearest-color selection.
+-   User-configured element colors must be content colors or white;
+    logical colors use the exact central reference HEX.
+-   Reduce source image colors and generated intermediate colors, such as
+    gradient shades, against the content palette and white using CIELAB
+    and Delta E 2000 for perceptual nearest-color selection.
 -   Do not distribute Delta E directly as a vector in error diffusion;
     use an appropriate linear color-space method for error diffusion.
 -   Ordered dithering uses a 4 × 4 Bayer threshold matrix.
@@ -1107,15 +1161,14 @@ pipeline as a real display request.
 -   Shape outlines never dither and use the nearest display color.
     Shape fills, including gradients, and images default to Blue Noise;
     their dithering method is configurable per element.
--   Images default to reducing against all display colors. An image may
-    instead select one logical or HEX foreground color and reduce against
-    the display background plus the nearest available display color to
-    that selection, even if the two map to the same color.
+-   Images default to reducing against all content colors and white. An
+    image may instead select one content color or white as foreground and
+    reduce against that color and white.
 -   Apply these defaults to existing elements without a per-element
     setting as well as newly created elements.
 -   Test experimentally against e-paper reference images.
--   Transparency compositing occurs before color reduction.
--   QR/barcodes are separate, sharp, and not dithered.
+-   Use binary transparency and draw elements in their configured order.
+-   QR/barcodes are sharp and not dithered.
 
 ## 13. Display API, key lifecycle, statistics, and security
 
@@ -1263,7 +1316,7 @@ content timezone remain independent.
 ### Weather
 
 -   Open-Meteo first; keep provider architecture modular.
--   Refresh only when a base/original render needs weather data and the
+-   Refresh only when a content render needs weather data and the
     shared cache is stale/missing; no periodic weather scheduler.
 -   Normalize/reuse location cache by coordinates.
 -   Per location at most one request/hour.
@@ -1317,7 +1370,7 @@ content timezone remain independent.
     articles, date sort, and deduplication.
 -   Article fields: title, summary, publication date/time, source name,
     original link. Configure which fields display.
--   Shared feed cache 15 minutes; refresh only when base render needs
+-   Shared feed cache 15 minutes; refresh only when rendering needs
     stale/missing data. Use locks and last-good fallback.
 -   Time window configurable (e.g. last 24 hours/7 days).
 -   Auto-fit number of articles based on available space; display each
@@ -1338,7 +1391,7 @@ content timezone remain independent.
 -   Shared cache 30 minutes.
 -   Fetch maximum 65 days into future and 35 days into past; include
     current and next month where relevant.
--   Refresh only on base render when cache is stale/missing; shared per
+-   Refresh only when rendering needs stale/missing data; shared per
     connection, with locks and last-good fallback. Do not block
     rendering on source failure.
 -   Calendar connections are user-owned, not centrally owned by Admin.
@@ -1387,9 +1440,10 @@ content timezone remain independent.
 -   All-day/multi-day events remain while ongoing (end \> now), do not
     duplicate each day, show title + all-day icon, and no date range.
     Past-started ongoing events remain.
--   Calendar colors: source color if available, then calendar default;
-    per-element/content overrides take precedence. Colors may be logical
-    or arbitrary HEX.
+-   Calendar colors use the content's assigned colors or white. Map
+    external source colors and calendar defaults to the content palette;
+    per-element/content overrides take precedence and must be selected
+    from the content's colors or white.
 -   Calendar element may combine multiple calendars.
 -   Choose event fields per element.
 -   Auto-fit event count within chosen horizon (today, today + tomorrow,
@@ -1416,7 +1470,7 @@ content timezone remain independent.
 -   No private authentication for external image URLs.
 -   Detect HTML preview pages and show guidance to obtain a direct image
     URL.
--   Global cache 60 minutes; fetch lazily during base rendering.
+-   Global cache 60 minutes; fetch lazily during rendering.
 -   Use last-good image on failure.
 -   If never fetched, render blank for that element and show editor
     error; rest of content continues.
@@ -1432,7 +1486,7 @@ content timezone remain independent.
 -   Use Laravel Queue.
 -   Priorities:
     -   High: queued display-triggered work, including retries.
-    -   Normal: manual base render and normal data-source updates.
+    -   Normal: manual content render and normal data-source updates.
     -   Low: mass rebuild, cleanup, maintenance.
 -   Configure worker counts separately per priority.
 -   Configure max retries, backoff (exponential), timeouts, and max
@@ -1482,20 +1536,23 @@ content timezone remain independent.
 
 ### Content overview
 
--   Core columns for all authorized users: Name, Active/Inactive status,
-    Last changed timestamp, Last edited by.
+-   Core columns for all authorized users: Name, Content ID, unrotated base
+    size, Active/Inactive status, Last changed timestamp, Last edited by.
 -   Do not show assigned users or creator in the overview; show those in
-    content detail.
+    content management.
 -   Admin overview additionally identifies orphaned contents and reason.
 -   Inactive contents remain visible with badge/filter.
 -   Table and tile/grid modes; save preference per user.
 -   Tiles are same size and show the last successful unrotated overview
-    preview, including separately composited QR/barcodes. Fit/contain
+    preview, including QR/barcodes. Fit/contain
     without distortion, neutral fill/placeholder when absent.
--   Preview cache is shared among users who have access and updates only
-    after successful render.
--   Do not show resolution or rotation values in overview.
--   No direct action buttons in rows/tiles; actions live on detail page.
+-   The overview preview is shared among users who have access and updates
+    only after saving the layout and successfully generating the preview.
+-   Show the unrotated base size; do not show rotation values in overview.
+-   Show the Settings button directly in rows/tiles for users with Edit or
+    Delete permission on the content. Users with Delete but not Edit can
+    view settings read-only. Show the Editor button only to users with Edit
+    permission; the content name is not a link.
 -   Search content name and tags for all users; Admin may additionally
     search creator and assigned users.
 -   Search only returns accessible contents (Admin sees all).
@@ -1521,8 +1578,8 @@ content timezone remain independent.
 -   Route `/setup`.
 -   Setup users see assigned contents; Admin sees all.
 -   One overview with active/inactive filters.
--   Show content name/status, final image preview, base and target
-    display resolutions, content rotation, assigned keys with
+-   Show content name/status, final image preview, fixed content
+    resolution, content rotation, assigned keys with
     name/description.
 -   No QR codes in setup view.
 -   Full key reveal only after valid Elevation.
@@ -1617,7 +1674,7 @@ Unknown display colors.
 -   Portable S3-compatible storage.
 -   Temporary upload cleanup scheduler; default retention 24 hours,
     configurable centrally, and protect active uploads/sessions.
--   Storage overview: total usage, images, temporary uploads, base
+-   Storage overview: total usage, images, temporary uploads, finished
     renders, display outputs, cache, temporary render files, system
     files, due cleanup, last/next cleanup.
 -   Admin can manually clean temporary files, protecting active
@@ -1626,12 +1683,12 @@ Unknown display colors.
     list name, size, age. Do not auto-delete; Admin manually cleans with
     confirmation.
 -   Admin can clear entire render cache while retaining originals,
-    configuration, saved base renderings, and permanent files; remove
+    configuration, saved finished renderings, and permanent files; remove
     only regenerable cache data.
--   Admin can delete one saved base rendering to force recreation next
+-   Admin can delete one saved finished rendering to force recreation next
     render; config/assets unchanged.
--   Admin can queue rebuild of all base renderings, show
-    progress/status, retry failures, and retain old base render until
+-   Admin can queue rebuild of all finished renderings, show
+    progress/status, retry failures, and retain old finished render until
     new one succeeds.
 -   Do not globally prebuild every display-specific variant.
 -   Scheduler cleans old temp render files and stale regenerable cache.
@@ -1693,15 +1750,38 @@ Unknown display colors.
 -   Ensure no global supersampling blurs pixel-perfect content.
 -   Verify rotation coordinate transforms and display-size compatibility
     after rotation.
--   Verify palette conversion/dithering and sharp undithered
-    QR/barcodes.
--   Verify transparency and removal of embedded color-profile metadata.
+-   Verify exact dimension compatibility and that reordered matching color
+    names map to the right planes.
+-   Verify requests missing any content color are rejected; additional display
+    colors are allowed and their planes are empty, including unknown colors.
+-   Verify palette conversion/dithering, element ordering and sharp
+    undithered QR/barcodes in the finished image.
+-   Verify content color restrictions, white element colors, fixed white
+    background, binary image transparency and removal of embedded
+    color-profile metadata.
+-   Verify both true-color editor previews and final display-palette
+    preview stay in the editor, render at content resolution, and can be
+    opened at original size; verify the border appears only when requested.
+-   Verify the overview uses its own reduced display preview including codes
+    and changes only after saving the layout.
+-   Verify an uncached or stale live content is rendered before EPD2
+    generation, while a valid render with a missing transfer is only
+    encoded. Verify scheduled content keeps its last successful render
+    until due and renders on request when none exists.
+-   Verify a request with reordered planes reuses the finished rendering
+    and only generates the corresponding EPD2 transfer if needed.
+-   Verify manual and scheduled renders do not pre-generate EPD2.
 -   Verify last-good output is retained on failures.
+-   Verify the first failed render on a display request serves a compatible
+    last-good output, including generating a missing plane-order/version
+    transfer from its own snapshot. Verify a missing or incompatible
+    finished render returns HTTP 404. Verify failure reporting and retries
+    remain active without a separate fallback-delivery log entry.
 -   Verify 50 MB hard limit behavior.
 -   Verify layout writes and editor previews do not acquire rendering locks,
     and expensive rendering/encoding runs outside content row transactions.
 -   Verify an edit from X to Y during display rendering lets X finish without
-    replacing Y's saved inputs or current base pointer; subsequent requests use Y.
+    replacing Y's saved inputs or current render pointer; subsequent requests use Y.
 
 ### API acceptance tests
 
@@ -1709,8 +1789,9 @@ Unknown display colors.
     HTTP interface and applicable EPD2 specifications.
 -   Verify API key/content ID validation, exact protocol status/error
     behavior, and hash semantics.
--   Verify the internal shared content hash changes after a QR/barcode-only
-    change and is independent of the requested display variant.
+-   Verify the internal shared content hash changes when a QR/barcode-only
+    change alters finished pixels and is independent of the requested
+    display variant.
 -   Verify the API image hash equals SHA-256 of the exact EPD2 body,
     including the header, for every display variant.
 -   Verify a missing display variant is generated directly and concurrent
@@ -1719,7 +1800,7 @@ Unknown display colors.
 -   Verify inactive content and invalid key responses comply with the
     HTTP interface and this project's requirements.
 -   Verify older issued response IDs still deliver their original bytes after
-    a new base render, until normal expiry or content deactivation/deletion.
+    a new render, until normal expiry or content deactivation/deletion.
 
 ### Security acceptance tests
 
@@ -1787,10 +1868,9 @@ Implement in dependency-aware stages, not as one large untested change:
     navigation.
 4.  Editor configuration model, element forms, optimistic locking,
     optional layout preview, and conflict UX.
-5.  Base rendering engine, raster/text layers, image normalization,
-    color management, and golden-master tests.
-6.  Display profiles, logical colors, display simulation, QR/barcode
-    post-processing.
+5.  Finished content rendering engine, raster/text elements, image
+    normalization, color management, QR/barcodes, and golden-master tests.
+6.  Content palette configuration, logical colors, and display compatibility.
 7.  Cache/hash lifecycle, queue orchestration, scheduled/live rendering,
     storage cleanup.
 8.  Display API compatibility and statistics.

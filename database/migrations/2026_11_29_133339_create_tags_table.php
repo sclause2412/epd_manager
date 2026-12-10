@@ -10,13 +10,11 @@ return new class extends Migration
 {
     public function up(): void
     {
-        if (! Schema::hasTable('tags')) {
-            Schema::create('tags', function (Blueprint $table) {
-                $table->ulid('id')->primary();
-                $table->string('name', 20)->unique();
-                $table->timestamps();
-            });
-        }
+        Schema::create('tags', function (Blueprint $table): void {
+            $table->ulid('id')->primary();
+            $table->string('name', 20)->unique();
+            $table->timestamps();
+        });
     }
 
     /**

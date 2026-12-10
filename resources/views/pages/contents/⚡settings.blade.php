@@ -1,10 +1,17 @@
 <?php
 
+use App\Jobs\GenerateOverviewPreview;
 use App\Models\Content;
+use App\Models\LogicalColor;
 use App\Models\User;
+use App\Services\Images\ContentImages;
 use App\Support\ContentDimensionValidator;
+use App\Support\ContentPalette;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Validation\ValidationException;
 use Livewire\Attributes\Locked;
 use Livewire\Attributes\Title;
 use Livewire\Component;
@@ -22,25 +29,12 @@ new #[Title('Content settings')] class extends Component
 
     public int $baseHeight = 480;
 
-    public int $allowedWidthMin = 800;
-
-    public int $allowedWidthMax = 800;
-
-    public int $allowedHeightMin = 480;
-
-    public int $allowedHeightMax = 480;
-
-    public float $aspectRatioTolerance = 0;
-
-    public int $displayCheckWidth = 800;
-
-    public int $displayCheckHeight = 480;
-
     public string $renderingMode = 'live';
 
-    /** @var array{compatible: bool, aspectRatio: string, deviation: float, reference: 'configured'|'base'}|null */
-    #[Locked]
-    public ?array $displayCheckResult = null;
+    public ?int $scheduleInterval = null;
+
+    /** @var list<string> */
+    public array $selectedColorIds = [];
 
     public int $rotation = 0;
 
@@ -48,159 +42,261 @@ new #[Title('Content settings')] class extends Component
 
     public bool $active = true;
 
+    public int $targetWidth = 800;
+
+    public int $targetHeight = 480;
+
+    public string $scaling = 'proportional';
+
     public function mount(Content $content): void
     {
-        Gate::authorize('update', $content);
+        Gate::authorize('settings', $content);
         $this->contentId = $content->id;
+        $this->targetWidth = $content->base_width;
+        $this->targetHeight = $content->base_height;
         $this->name = $content->name;
         $this->description = $content->description ?? '';
         $this->baseWidth = $content->base_width;
         $this->baseHeight = $content->base_height;
-        $this->allowedWidthMin = $content->allowed_width_min;
-        $this->allowedWidthMax = $content->allowed_width_max;
-        $this->allowedHeightMin = $content->allowed_height_min;
-        $this->allowedHeightMax = $content->allowed_height_max;
-        $this->aspectRatioTolerance = (float) $content->aspect_ratio_tolerance;
-        [$this->displayCheckWidth, $this->displayCheckHeight] = ContentDimensionValidator::contentOrientedDisplayDimensions($content->base_width, $content->base_height, $content->rotation);
         $this->rotation = $content->rotation;
         $this->renderingMode = $content->rendering_mode;
+        $this->scheduleInterval = $content->schedule_interval;
         $this->language = $content->language;
         $this->active = $content->active;
+        $this->selectedColorIds = $this->assignedColorIds($content);
     }
 
-    public function updatedDisplayCheckWidth(): void
-    {
-        $this->displayCheckResult = null;
-    }
-
-    public function updatedDisplayCheckHeight(): void
-    {
-        $this->displayCheckResult = null;
-    }
-
-    public function updatedBaseWidth(): void
-    {
-        $this->displayCheckResult = null;
-    }
-
-    public function updatedBaseHeight(): void
-    {
-        $this->displayCheckResult = null;
-    }
-
-    public function updatedRotation(): void
-    {
-        $this->displayCheckResult = null;
-    }
-
-    public function orientedDisplayWidth(): int
-    {
-        return in_array($this->rotation, [90, 270], true) ? $this->displayCheckHeight : $this->displayCheckWidth;
-    }
-
-    public function orientedDisplayHeight(): int
-    {
-        return in_array($this->rotation, [90, 270], true) ? $this->displayCheckWidth : $this->displayCheckHeight;
-    }
-
-    public function updatedAspectRatioTolerance(): void
-    {
-        $this->displayCheckResult = null;
-    }
-
-    public function baseAspectRatio(): ?string
-    {
-        if ($this->baseWidth < 1 || $this->baseHeight < 1) {
-            return null;
-        }
-
-        return ContentDimensionValidator::normalizeAspectRatio($this->baseWidth.':'.$this->baseHeight);
-    }
-
-    public function checkDisplayCompatibility(): void
+    public function duplicate(ContentImages $images): mixed
     {
         $content = Content::query()->findOrFail($this->contentId);
         Gate::authorize('update', $content);
-        $this->displayCheckResult = null;
-
+        Gate::authorize('create', Content::class);
+        $user = Auth::user();
+        abort_unless($user instanceof User, 403);
         $this->validate([
-            'displayCheckWidth' => ['required', 'integer', 'min:1', 'max:4000'],
-            'displayCheckHeight' => ['required', 'integer', 'min:1', 'max:4000'],
-            'baseWidth' => ['required', 'integer', 'min:1', 'max:4000'],
-            'baseHeight' => ['required', 'integer', 'min:1', 'max:4000'],
-            'allowedWidthMin' => ['required', 'integer', 'min:1', 'max:4000'],
-            'allowedWidthMax' => ['required', 'integer', 'min:1', 'max:4000'],
-            'allowedHeightMin' => ['required', 'integer', 'min:1', 'max:4000'],
-            'allowedHeightMax' => ['required', 'integer', 'min:1', 'max:4000'],
-            'aspectRatioTolerance' => ['required', 'numeric', 'min:0', 'max:100'],
-            'rotation' => ['required', 'integer', 'in:0,90,180,270'],
+            'targetWidth' => ['required', 'integer', 'min:1', 'max:4000'],
+            'targetHeight' => ['required', 'integer', 'min:1', 'max:4000'],
+            'scaling' => ['required', 'string', 'in:center,proportional,stretch'],
         ]);
+        ContentDimensionValidator::validateBaseDimensions($this->targetWidth, $this->targetHeight);
 
+        $copiedContentId = null;
         try {
-            ContentDimensionValidator::validateBaseDimensions($this->baseWidth, $this->baseHeight);
-        } catch (\InvalidArgumentException $exception) {
-            $this->addError('baseWidth', $exception->getMessage());
+            $duplicated = DB::transaction(function () use ($user, $images, &$copiedContentId): Content {
+                $content = Content::query()->lockForUpdate()->findOrFail($this->contentId);
+                Gate::authorize('update', $content);
+                $colors = DB::table('content_logical_color')
+                    ->where('content_id', $content->id)
+                    ->get(['logical_color_id']);
+                if ($colors->isEmpty()) {
+                    throw ValidationException::withMessages(['scaling' => __('Save at least one content color before duplicating.')]);
+                }
+                $layout = is_array($content->layout) ? $this->scaleLayout($content->layout, $content->base_width, $content->base_height, $this->targetWidth, $this->targetHeight, $this->scaling) : null;
+                $duplicated = new Content([
+                    'name' => $content->name,
+                    'description' => $content->description,
+                    'active' => true,
+                    'base_width' => $this->targetWidth,
+                    'base_height' => $this->targetHeight,
+                    'rotation' => $content->rotation,
+                    'rendering_mode' => $content->rendering_mode,
+                    'schedule_interval' => $content->schedule_interval,
+                    'language' => $content->language,
+                    'data_source' => $content->data_source,
+                    'layout' => null,
+                ]);
+                $duplicated->creator_id = $user->id;
+                $duplicated->creator_name = $user->name;
+                $duplicated->last_editor_id = $user->id;
+                $duplicated->last_editor_name = $user->name;
+                $duplicated->last_changed_at = now();
+                $duplicated->save();
+                if ($layout !== null) {
+                    $copiedContentId = $duplicated->id;
+                    $duplicated->layout = $images->copyLayout($layout, $content->id, $duplicated->id);
+                    $duplicated->save();
+                }
+                $duplicated->users()->attach($user->id);
 
-            return;
+                foreach ($colors as $color) {
+                    DB::table('content_logical_color')->insert([
+                        'content_id' => $duplicated->id,
+                        'logical_color_id' => $color->logical_color_id,
+                    ]);
+                }
+                if ($layout !== null) {
+                    dispatch(new GenerateOverviewPreview($duplicated->id, GenerateOverviewPreview::layoutHash($duplicated)));
+                }
+
+                return $duplicated;
+            });
+        } catch (\Throwable $exception) {
+            if ($copiedContentId !== null) {
+                report_unless(Storage::disk('local')->deleteDirectory('content-images/'.$copiedContentId), new \RuntimeException('Could not remove images from the failed content duplication.'));
+            }
+
+            throw $exception;
         }
 
-        try {
-            ContentDimensionValidator::validateRange($this->allowedWidthMin, $this->allowedWidthMax, $this->allowedHeightMin, $this->allowedHeightMax);
-        } catch (\InvalidArgumentException $exception) {
-            $this->addError('allowedWidthMin', $exception->getMessage());
-
-            return;
-        }
-
-        $this->displayCheckResult = ContentDimensionValidator::evaluateDisplayCompatibility($this->baseWidth, $this->baseHeight, $this->allowedWidthMin, $this->allowedWidthMax, $this->allowedHeightMin, $this->allowedHeightMax, null, $this->aspectRatioTolerance, $this->displayCheckWidth, $this->displayCheckHeight, $this->rotation);
+        return $this->redirect(route('contents.editor', $duplicated), navigate: true);
     }
 
     public function save(): mixed
     {
         $content = Content::query()->findOrFail($this->contentId);
         Gate::authorize('update', $content);
+        $this->name = trim($this->name);
+        $this->description = trim($this->description);
         $this->validate([
             'name' => ['required', 'string', 'max:150'],
             'description' => ['nullable', 'string', 'max:2000'],
             'baseWidth' => ['required', 'integer', 'min:1', 'max:4000'],
             'baseHeight' => ['required', 'integer', 'min:1', 'max:4000'],
-            'allowedWidthMin' => ['required', 'integer', 'min:1', 'max:4000'],
-            'allowedWidthMax' => ['required', 'integer', 'min:1', 'max:4000'],
-            'allowedHeightMin' => ['required', 'integer', 'min:1', 'max:4000'],
-            'allowedHeightMax' => ['required', 'integer', 'min:1', 'max:4000'],
-            'aspectRatioTolerance' => ['required', 'numeric', 'min:0', 'max:100'],
             'rotation' => ['required', 'integer', 'in:0,90,180,270'],
             'renderingMode' => ['required', 'string', 'in:live,scheduled'],
+            'scheduleInterval' => ['nullable', 'required_if:renderingMode,scheduled', 'integer', 'min:1', 'max:4294967295'],
             'language' => ['required', 'string', 'in:de,en,individual'],
+            'active' => ['required', 'boolean'],
+            'selectedColorIds' => ['required', 'array', 'list', 'min:1', 'max:255'],
+            'selectedColorIds.*' => ['required', 'string', 'distinct'],
         ]);
         ContentDimensionValidator::validateBaseDimensions($this->baseWidth, $this->baseHeight);
-        ContentDimensionValidator::validateRange($this->allowedWidthMin, $this->allowedWidthMax, $this->allowedHeightMin, $this->allowedHeightMax);
-        $aspectRatio = ContentDimensionValidator::normalizeAspectRatio($this->baseWidth.':'.$this->baseHeight);
 
         $user = Auth::user();
         abort_unless($user instanceof User, 403);
 
-        $content->update([
-            'name' => trim($this->name),
-            'description' => trim($this->description) ?: null,
-            'active' => $this->active,
-            'base_width' => $this->baseWidth,
-            'base_height' => $this->baseHeight,
-            'allowed_width_min' => $this->allowedWidthMin,
-            'allowed_width_max' => $this->allowedWidthMax,
-            'allowed_height_min' => $this->allowedHeightMin,
-            'allowed_height_max' => $this->allowedHeightMax,
-            'aspect_ratio' => $aspectRatio,
-            'aspect_ratio_tolerance' => $this->aspectRatioTolerance,
-            'rotation' => $this->rotation,
-            'rendering_mode' => $this->renderingMode,
-            'language' => $this->language,
-            'last_editor_id' => $user->id,
-            'last_editor_name' => $user->name,
-            'last_changed_at' => now(),
-        ]);
+        DB::transaction(function () use ($user): void {
+            $colors = LogicalColor::query()->whereIn('id', $this->selectedColorIds)->orderBy('id')->lockForUpdate()->get();
+            if ($colors->count() !== count($this->selectedColorIds) || $colors->contains(fn (LogicalColor $color): bool => strtolower(trim($color->name)) === 'white')) {
+                throw ValidationException::withMessages(['selectedColorIds' => __('Select valid, non-white logical colors.')]);
+            }
 
-        return $this->redirect(route('contents.show', $content), navigate: true);
+            $content = Content::query()->lockForUpdate()->findOrFail($this->contentId);
+            Gate::authorize('update', $content);
+            $existingColors = $this->assignedColorIds($content);
+            $selectedColors = $this->selectedColorIds;
+            sort($existingColors);
+            sort($selectedColors);
+            $colorsChanged = $existingColors !== $selectedColors;
+            $removedColors = array_diff($existingColors, $selectedColors);
+            $elements = $content->layout['elements'] ?? [];
+            throw_unless(is_array($elements), RuntimeException::class, 'Invalid content layout.');
+            if (array_intersect($removedColors, ContentPalette::usedColorIds($elements)) !== []) {
+                throw ValidationException::withMessages([
+                    'selectedColorIds' => __('Replace this color in the editor before removing it from the content, including under Other stored colors.'),
+                ]);
+            }
+            $content->fill([
+                'name' => $this->name,
+                'description' => $this->description === '' ? null : $this->description,
+                'active' => $this->active,
+                'base_width' => $this->baseWidth,
+                'base_height' => $this->baseHeight,
+                'rotation' => $this->rotation,
+                'rendering_mode' => $this->renderingMode,
+                'schedule_interval' => $this->scheduleInterval,
+                'language' => $this->language,
+            ]);
+
+            if ($content->isDirty() || $colorsChanged) {
+                $content->last_editor_id = $user->id;
+                $content->last_editor_name = $user->name;
+                $content->last_changed_at = now();
+                $content->save();
+            }
+
+            if ($colorsChanged) {
+                DB::table('content_logical_color')->where('content_id', $content->id)->delete();
+                foreach ($this->selectedColorIds as $colorId) {
+                    DB::table('content_logical_color')->insert([
+                        'content_id' => $content->id,
+                        'logical_color_id' => $colorId,
+                    ]);
+                }
+            }
+        });
+
+        session()->flash('content-settings-status', __('Content settings saved.'));
+
+        return $this->redirect(route('contents.settings', $content), navigate: true);
+    }
+
+    /** @return array{content: Content, canEdit: bool, colors: \Illuminate\Database\Eloquent\Collection<string, LogicalColor>} */
+    public function with(): array
+    {
+        $content = Content::query()->findOrFail($this->contentId);
+        Gate::authorize('settings', $content);
+
+        return [
+            'content' => $content,
+            'canEdit' => Gate::allows('update', $content),
+            'colors' => LogicalColor::query()->orderBy('name')->get()->reject(fn (LogicalColor $color): bool => strtolower(trim($color->name)) === 'white')->keyBy('id'),
+        ];
+    }
+
+    /** @return list<string> */
+    private function assignedColorIds(Content $content): array
+    {
+        $ids = [];
+        foreach (DB::table('content_logical_color')->where('content_id', $content->id)->pluck('logical_color_id') as $id) {
+            throw_unless(is_string($id), RuntimeException::class, 'Invalid assigned logical color.');
+            $ids[] = $id;
+        }
+
+        return $ids;
+    }
+
+    /**
+     * @param  array<string, mixed>  $layout
+     * @return array<string, mixed>
+     */
+    private function scaleLayout(array $layout, int $sourceWidth, int $sourceHeight, int $targetWidth, int $targetHeight, string $scaling): array
+    {
+        if (! array_key_exists('elements', $layout)) {
+            return $layout;
+        }
+
+        throw_unless(is_array($layout['elements']), ValidationException::withMessages(['scaling' => __('The source layout is invalid.')]));
+        $scaleX = $scaling === 'center' ? 1 : $targetWidth / $sourceWidth;
+        $scaleY = $scaling === 'center' ? 1 : $targetHeight / $sourceHeight;
+        if ($scaling === 'proportional') {
+            $scaleX = $scaleY = min($scaleX, $scaleY);
+        }
+        $offsetX = ($targetWidth - $sourceWidth * $scaleX) / 2;
+        $offsetY = ($targetHeight - $sourceHeight * $scaleY) / 2;
+
+        foreach ($layout['elements'] as $index => $element) {
+            throw_unless(is_array($element), ValidationException::withMessages(['scaling' => __('The source layout is invalid.')]));
+            foreach (['x' => [$scaleX, $offsetX, -4000, 4000], 'y' => [$scaleY, $offsetY, -4000, 4000], 'width' => [$scaleX, 0, 1, 4000], 'height' => [$scaleY, 0, 1, 4000]] as $key => [$scale, $offset, $min, $max]) {
+                $element[$key] = $this->scaledValue($element[$key] ?? null, $scale, $offset, $min, $max);
+            }
+            if (is_array($element['style'] ?? null)) {
+                foreach (['font_size' => [$scaleY, 1, 512], 'line_spacing' => [$scaleY, 0, 100], 'character_spacing' => [$scaleX, -20, 100]] as $key => [$scale, $min, $max]) {
+                    if (array_key_exists($key, $element['style'])) {
+                        $element['style'][$key] = $this->scaledValue($element['style'][$key], $scale, 0, $min, $max, $key !== 'character_spacing');
+                    }
+                }
+            }
+            if (is_array($element['settings'] ?? null) && array_key_exists('stroke_width', $element['settings'])) {
+                $element['settings']['stroke_width'] = $this->scaledValue($element['settings']['stroke_width'], min($scaleX, $scaleY), 0, 0, 100);
+            }
+            $layout['elements'][$index] = $element;
+        }
+
+        return $layout;
+    }
+
+    private function scaledValue(mixed $value, float $scale, float $offset, int $min, int $max, bool $integer = true): int|float
+    {
+        if (! is_numeric($value)) {
+            throw ValidationException::withMessages(['scaling' => __('The source layout contains invalid dimensions.')]);
+        }
+        $result = round((float) $value * $scale + $offset, $integer ? 0 : 2);
+        if (! is_finite($result) || $result < $min || $result > $max) {
+            throw ValidationException::withMessages(['scaling' => __('The selected dimensions would put an element outside the editor limits.')]);
+        }
+
+        return $integer ? (int) $result : $result;
     }
 };
 ?>
@@ -209,153 +305,103 @@ new #[Title('Content settings')] class extends Component
     <div class="mx-auto w-full max-w-3xl">
         <flux:heading size="xl">{{ __('Content settings') }}</flux:heading>
 
+        @if (session('content-settings-status'))
+            <p role="status" class="mt-4 text-green-700 dark:text-green-400">{{ session('content-settings-status') }}</p>
+        @endif
+        @unless ($canEdit)
+            <p class="mt-4 text-sm text-zinc-500">{{ __('You have read-only access to these settings.') }}</p>
+        @endunless
+
         <form wire:submit="save" class="mt-6 flex flex-col gap-5">
             <div class="flex flex-wrap justify-end gap-3">
-                <flux:button variant="outline" href="{{ route('contents.show', $contentId) }}" wire:navigate>
-                    {{ __('Back to content') }}
+                <flux:button variant="outline" href="{{ route('contents.index') }}" wire:navigate>
+                    {{ __('Back to contents') }}
                 </flux:button>
-                <flux:button type="submit">{{ __('Save') }}</flux:button>
+                @if ($canEdit)
+                    <flux:button variant="outline" href="{{ route('contents.editor', $content) }}" wire:navigate>
+                        {{ __('Editor') }}
+                    </flux:button>
+                @endif
+                @can('delete', $content)
+                    <span
+                        class="self-center text-sm text-zinc-500">{{ __('Content deletion is not available yet.') }}</span>
+                    <flux:button type="button" variant="danger" disabled>{{ __('Delete') }}</flux:button>
+                @endcan
+                @if ($canEdit)
+                    <flux:button type="submit" wire:loading.attr="disabled" wire:target="save">{{ __('Save') }}
+                    </flux:button>
+                @endif
             </div>
-            <flux:input wire:model="name" label="{{ __('Name') }}" required maxlength="150" />
-            <flux:textarea wire:model="description" label="{{ __('Description') }}" maxlength="2000" />
-            <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <flux:input wire:model.live="baseWidth" type="number" label="{{ __('Base width') }}" min="1"
-                    max="4000" required />
-                <flux:input wire:model.live="baseHeight" type="number" label="{{ __('Base height') }}" min="1"
-                    max="4000" required />
-            </div>
-            <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <flux:input wire:model="allowedWidthMin" type="number" label="{{ __('Minimum display width') }}"
-                    min="1" max="4000" />
-                <flux:input wire:model="allowedWidthMax" type="number" label="{{ __('Maximum display width') }}"
-                    min="1" max="4000" />
-                <flux:input wire:model="allowedHeightMin" type="number" label="{{ __('Minimum display height') }}"
-                    min="1" max="4000" />
-                <flux:input wire:model="allowedHeightMax" type="number" label="{{ __('Maximum display height') }}"
-                    min="1" max="4000" />
-            </div>
-            <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <div class="flex flex-col justify-center gap-1">
-                    <span class="text-sm font-medium text-zinc-800 dark:text-white">{{ __('Aspect ratio') }}</span>
-                    <span class="text-sm text-zinc-500 dark:text-zinc-400">{{ $this->baseAspectRatio() ?? '-' }}</span>
+            <fieldset @disabled(!$canEdit) class="flex flex-col gap-5">
+                <flux:input wire:model="name" label="{{ __('Name') }}" required maxlength="150" />
+                <flux:textarea wire:model="description" label="{{ __('Description') }}" maxlength="2000" />
+                <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                    <flux:input wire:model.live="baseWidth" type="number" label="{{ __('Base width') }}"
+                        min="1" max="4000" required />
+                    <flux:input wire:model.live="baseHeight" type="number" label="{{ __('Base height') }}"
+                        min="1" max="4000" required />
                 </div>
-                <flux:input wire:model.live="aspectRatioTolerance" type="number" step="0.01"
-                    label="{{ __('Aspect tolerance (%)') }}" min="0" max="100" />
-            </div>
-            <flux:modal.trigger name="display-validation">
-                <flux:button type="button" variant="outline">{{ __('Check display compatibility') }}</flux:button>
-            </flux:modal.trigger>
-            <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <flux:select wire:model="rotation" label="{{ __('Rotation') }}">
-                    @foreach ([0, 90, 180, 270] as $rotation)
-                        <flux:select.option value="{{ $rotation }}">{{ $rotation }}°</flux:select.option>
+                <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                    <flux:select wire:model.live="rotation" label="{{ __('Rotation') }}">
+                        @foreach ([0, 90, 180, 270] as $rotation)
+                            <flux:select.option wire:key="rotation-{{ $rotation }}" value="{{ $rotation }}">
+                                {{ $rotation }}°</flux:select.option>
+                        @endforeach
+                    </flux:select>
+                    <flux:select wire:model="language" label="{{ __('Language') }}">
+                        <flux:select.option value="en">English</flux:select.option>
+                        <flux:select.option value="de">German</flux:select.option>
+                        <flux:select.option value="individual">Individual</flux:select.option>
+                    </flux:select>
+                </div>
+                <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                    <flux:select wire:model.live="renderingMode" label="{{ __('Rendering mode') }}">
+                        <flux:select.option value="live">Live</flux:select.option>
+                        <flux:select.option value="scheduled">Scheduled</flux:select.option>
+                    </flux:select>
+                    @if ($renderingMode === 'scheduled')
+                        <flux:input wire:model="scheduleInterval" type="number" label="{{ __('Interval (minutes)') }}"
+                            min="1" max="4294967295" required />
+                    @endif
+                </div>
+                <flux:checkbox wire:model="active" label="{{ __('Active') }}" :disabled="!$canEdit"
+                    :aria-disabled="$canEdit ? null : 'true'" />
+                <div class="flex flex-col gap-3">
+                    <flux:heading size="sm">{{ __('Content colors') }}</flux:heading>
+                    <p class="text-sm text-zinc-500">
+                        {{ __('Select at least one color. White is always available and is not a color plane.') }}</p>
+                    @foreach ($colors as $color)
+                        <flux:checkbox wire:key="color-{{ $color->id }}" wire:model.live="selectedColorIds"
+                            value="{{ $color->id }}" :label="$color->name . ' (' . $color->reference_hex . ')'"
+                            :disabled="!$canEdit" :aria-disabled="$canEdit ? null : 'true'" />
                     @endforeach
-                </flux:select>
-                <flux:select wire:model="language" label="{{ __('Language') }}">
-                    <flux:select.option value="en">English</flux:select.option>
-                    <flux:select.option value="de">German</flux:select.option>
-                    <flux:select.option value="individual">Individual</flux:select.option>
-                </flux:select>
-            </div>
-            <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <flux:select wire:model="renderingMode" label="{{ __('Rendering mode') }}">
-                    <flux:select.option value="live">Live</flux:select.option>
-                    <flux:select.option value="scheduled">Scheduled</flux:select.option>
-                </flux:select>
-            </div>
-            <flux:checkbox wire:model="active" label="{{ __('Active') }}" />
+                    <flux:error name="selectedColorIds" />
+                    <flux:error name="selectedColorIds.*" />
+                </div>
+            </fieldset>
         </form>
 
-        <flux:modal name="display-validation" class="md:min-w-md">
-            <div class="space-y-6">
-                <div>
-                    <flux:heading size="lg">{{ __('Display validation') }}</flux:heading>
-                    <flux:subheading>
-                        {{ __('Check whether a display fits the current content settings. This does not change those settings.') }}
-                        {{ __('Dimensions and ratios in the result are shown in content orientation.') }}
-                    </flux:subheading>
-                </div>
-
-                <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                    <flux:input wire:model.live="displayCheckWidth" type="number" label="{{ __('Display width') }}"
+        @if ($canEdit && Gate::allows('create', App\Models\Content::class))
+            <details class="mt-6 rounded-xl border border-zinc-200 p-4 dark:border-zinc-700">
+                <summary class="cursor-pointer font-medium">{{ __('Duplicate content') }}</summary>
+                <p class="mt-4 text-sm text-zinc-500">{{ __('Duplication uses the last saved content settings.') }}</p>
+                <p class="mt-2 text-sm text-zinc-500">
+                    {{ __('When stretching, font size follows the vertical scale; glyphs are not stretched horizontally.') }}
+                </p>
+                <form wire:submit="duplicate" class="mt-4 grid gap-4 sm:grid-cols-4">
+                    <flux:input wire:model="targetWidth" type="number" label="{{ __('Target width') }}" min="1"
+                        max="4000" required />
+                    <flux:input wire:model="targetHeight" type="number" label="{{ __('Target height') }}"
                         min="1" max="4000" required />
-                    <flux:input wire:model.live="displayCheckHeight" type="number" label="{{ __('Display height') }}"
-                        min="1" max="4000" required />
-                </div>
+                    <flux:select wire:model="scaling" label="{{ __('Scaling') }}">
+                        <flux:select.option value="center">Center without scaling</flux:select.option>
+                        <flux:select.option value="proportional">Proportional</flux:select.option>
+                        <flux:select.option value="stretch">Non-proportional</flux:select.option>
+                    </flux:select>
+                    <flux:button type="submit" class="self-end">{{ __('Duplicate') }}</flux:button>
+                </form>
+            </details>
+        @endif
 
-                <flux:button type="button" wire:click="checkDisplayCompatibility">
-                    {{ __('Check') }}
-                </flux:button>
-
-                @if ($displayCheckResult !== null)
-                    <div role="status" aria-live="polite" class="space-y-3 rounded-xl border p-4">
-                        <p
-                            class="{{ $displayCheckResult['compatible'] ? 'font-semibold text-green-700 dark:text-green-400' : 'font-semibold text-red-700 dark:text-red-400' }}">
-                            {{ $displayCheckResult['compatible'] ? __('Display OK') : __('Display not OK') }}
-                        </p>
-                        <dl class="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                            <div>
-                                <dt class="text-sm text-zinc-500">{{ __('Allowed display width') }}</dt>
-                                <dd class="font-medium">{{ $allowedWidthMin }} - {{ $allowedWidthMax }} px</dd>
-                            </div>
-                            <div>
-                                <dt class="text-sm text-zinc-500">{{ __('Allowed display height') }}</dt>
-                                <dd class="font-medium">{{ $allowedHeightMin }} - {{ $allowedHeightMax }} px</dd>
-                            </div>
-                            <div>
-                                <dt class="text-sm text-zinc-500">{{ __('Required aspect ratio') }}</dt>
-                                <dd class="font-medium">{{ $this->baseAspectRatio() ?? '-' }}</dd>
-                            </div>
-                            <div>
-                                <dt class="text-sm text-zinc-500">{{ __('Accept tolerance') }}</dt>
-                                <dd class="font-medium">
-                                    {{ number_format($aspectRatioTolerance, 2, '.', '') }}%
-                                </dd>
-                            </div>
-                            <div>
-                                <dt class="text-sm text-zinc-500">{{ __('Actual aspect ratio') }}</dt>
-                                <dd class="font-medium">{{ $displayCheckResult['aspectRatio'] }}</dd>
-                            </div>
-                            <div>
-                                <dt class="text-sm text-zinc-500">{{ __('Deviation') }}</dt>
-                                <dd class="font-medium">
-                                    {{ number_format($displayCheckResult['deviation'], 2, '.', '') }}%
-                                    {{ $displayCheckResult['reference'] === 'configured' ? __('from configured aspect ratio') : __('from base content ratio') }}
-                                </dd>
-                            </div>
-                        </dl>
-                        @if (!$displayCheckResult['compatible'])
-                            <ul class="list-inside list-disc space-y-1 text-sm text-red-700 dark:text-red-400">
-                                @if ($this->orientedDisplayWidth() < $allowedWidthMin)
-                                    <li>{{ __('Display width too low; min. :min px allowed.', ['min' => $allowedWidthMin]) }}
-                                    </li>
-                                @endif
-                                @if ($this->orientedDisplayWidth() > $allowedWidthMax)
-                                    <li>{{ __('Display width too high; max. :max px allowed.', ['max' => $allowedWidthMax]) }}
-                                    </li>
-                                @endif
-                                @if ($this->orientedDisplayHeight() < $allowedHeightMin)
-                                    <li>{{ __('Display height too low; min. :min px allowed.', ['min' => $allowedHeightMin]) }}
-                                    </li>
-                                @endif
-                                @if ($this->orientedDisplayHeight() > $allowedHeightMax)
-                                    <li>{{ __('Display height too high; max. :max px allowed.', ['max' => $allowedHeightMax]) }}
-                                    </li>
-                                @endif
-                                @if ($displayCheckResult['deviation'] > $aspectRatioTolerance)
-                                    <li>{{ __('Aspect ratio deviation exceeds the accepted tolerance.') }}</li>
-                                @endif
-                            </ul>
-                        @endif
-                    </div>
-                @endif
-
-                <div class="flex justify-end">
-                    <flux:modal.close>
-                        <flux:button variant="ghost">{{ __('Close') }}</flux:button>
-                    </flux:modal.close>
-                </div>
-            </div>
-        </flux:modal>
     </div>
 </section>

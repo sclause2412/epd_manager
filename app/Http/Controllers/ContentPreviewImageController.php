@@ -9,6 +9,7 @@ use App\Services\Rendering\PreviewImageStore;
 use Illuminate\Http\Response;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\Facades\Storage;
 
 final class ContentPreviewImageController extends Controller
 {
@@ -19,7 +20,9 @@ final class ContentPreviewImageController extends Controller
         $userId = Auth::id();
         abort_unless(is_string($userId), 404);
 
-        $png = $previewImages->get($content->id, $userId, $token);
+        $png = $token === 'overview'
+            ? Storage::disk()->get($content->overviewPreviewPath())
+            : $previewImages->get($content->id, $userId, $token);
         abort_unless(is_string($png), 404);
 
         return response($png, 200, [

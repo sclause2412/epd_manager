@@ -25,12 +25,11 @@ final class EnsureElevation
             $user = $user->fresh();
         }
 
-        abort_unless(
-            $user instanceof User
-                && $this->elevationService->activeUntil($user, $request->session()) !== null,
-            403,
-            __('Elevation is required to perform this action.'),
-        );
+        if (! $user instanceof User || $this->elevationService->activeUntil($user, $request->session()) === null) {
+            $request->session()->put('url.intended', $request->fullUrl());
+
+            return to_route('elevation.confirm');
+        }
 
         return $next($request);
     }

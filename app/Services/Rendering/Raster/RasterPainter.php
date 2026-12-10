@@ -8,6 +8,8 @@ interface RasterPainter
 {
     public function canvas(int $width, int $height, bool $transparent): RasterImage;
 
+    public function checkerboard(int $width, int $height, string $color): RasterImage;
+
     public function readPng(string $path): RasterImage;
 
     public function readBinary(string $bytes): RasterImage;

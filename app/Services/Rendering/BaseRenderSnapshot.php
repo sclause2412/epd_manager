@@ -6,16 +6,14 @@ namespace App\Services\Rendering;
 
 use App\Models\Content;
 
-/** @phpstan-import-type DisplayLayer from DisplayBarcodeComposer */
 final readonly class BaseRenderSnapshot
 {
-    /** @param list<DisplayLayer> $layers */
+    /** @param array<string, array{name: string, hex: string}> $palette */
     public function __construct(
         public Content $content,
         public string $png,
-        public array $layers,
+        public array $palette,
         public string $hash,
-        public ?string $previewPng = null,
         public bool $missingImages = false,
     ) {}
 }

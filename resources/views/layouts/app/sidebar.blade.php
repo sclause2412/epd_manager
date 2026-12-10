@@ -15,7 +15,7 @@
 
         <flux:sidebar.nav>
             <flux:sidebar.group :heading="__('Platform')" class="grid">
-                <flux:sidebar.item icon="home" :href="route('dashboard')" :current="request()->routeIs('dashboard')"
+                <flux:sidebar.item icon="house" :href="route('dashboard')" :current="request()->routeIs('dashboard')"
                     wire:navigate>
                     {{ __('Dashboard') }}
                 </flux:sidebar.item>
@@ -26,7 +26,7 @@
                             $navigationUser->permission_edit ||
                             $navigationUser->permission_delete ||
                             $navigationUser->permission_setup))
-                    <flux:sidebar.item icon="rectangle-stack" :href="route('contents.index')"
+                    <flux:sidebar.item icon="layers" :href="route('contents.index')"
                         :current="request()->routeIs('contents.*')" wire:navigate>
                         {{ __('Contents') }}
                     </flux:sidebar.item>
@@ -34,15 +34,19 @@
                 @if (
                     $navigationUser instanceof App\Models\User &&
                         ($navigationUser->permission_admin || $navigationUser->permission_setup))
-                    <flux:sidebar.item icon="information-circle" :href="route('setup')"
-                        :current="request()->routeIs('setup')" wire:navigate>
+                    <flux:sidebar.item icon="info" :href="route('setup')" :current="request()->routeIs('setup')"
+                        wire:navigate>
                         {{ __('Setup') }}
                     </flux:sidebar.item>
                 @endif
-                @can('manage-display-profiles')
-                    <flux:sidebar.item icon="rectangle-stack" :href="route('display-profiles.index')"
-                        :current="request()->routeIs('display-profiles.*')" wire:navigate>
-                        {{ __('Display profiles') }}
+                @can('manage-logical-colors')
+                    <flux:sidebar.item icon="swatch-book" :href="route('logical-colors.index')"
+                        :current="request()->routeIs('logical-colors.*')" wire:navigate x-data="{ elevated: false }"
+                        x-on:elevation-status.window="elevated = $event.detail.active"
+                        x-bind:class="elevated ? 'text-green-700! dark:text-green-400!' : 'text-red-700! dark:text-red-400!'">
+                        {{ __('Logical colors') }}
+                        <span class="sr-only"
+                            x-text="elevated ? @js(__('Elevation active')) : @js(__('Elevation required'))"></span>
                     </flux:sidebar.item>
                 @endcan
             </flux:sidebar.group>
@@ -56,7 +60,7 @@
 
     <!-- Mobile User Menu -->
     <flux:header class="lg:hidden">
-        <flux:sidebar.toggle class="lg:hidden" icon="bars-2" inset="left" />
+        <flux:sidebar.toggle class="lg:hidden" icon="menu" inset="left" />
 
         <flux:spacer />
 
@@ -89,8 +93,8 @@
 
                 <form method="POST" action="{{ route('logout') }}" class="w-full">
                     @csrf
-                    <flux:menu.item as="button" type="submit" icon="arrow-right-start-on-rectangle"
-                        class="w-full cursor-pointer" data-test="logout-button">
+                    <flux:menu.item as="button" type="submit" icon="log-out" class="w-full cursor-pointer"
+                        data-test="logout-button">
                         {{ __('Log out') }}
                     </flux:menu.item>
                 </form>

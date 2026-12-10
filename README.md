@@ -14,34 +14,44 @@ The original backend is only a display-testing example, not the basis for
 EPD Manager's implementation. API-key management and internal caching and
 hashing are governed by this project's own requirements.
 
-## Current features
+## Features
 
 - Create, duplicate, and manage content and layouts.
 - Edit and preview text, date/time, shapes, images, icons, QR codes, and
   barcodes.
 - Configure dithering per element: text and icons default to Off; shape fills
   and images default to Blue Noise. Outlines and codes remain undithered.
-- Simulate one admin-managed display profile in Final preview, with five
-  collapsible rendering stages and session-scoped visibility preferences.
-- Queue manual base renders with effective-data caching and render-failure
-  email notifications.
+- Select fixed content dimensions and colors from the global palette when
+  creating content; adjust them in settings. Editor elements select from
+  that palette.
+- Admins can add and edit logical colors and delete unassigned ones; white is
+  protected.
+- Render a finished image for display output, including sharp QR codes and
+  barcodes. Save an independent, reduced overview preview with the layout.
+- Show true-color and display-color previews in the editor with original-size inspection.
+- Automatically render scheduled content with effective-data caching and
+  render-failure email notifications.
 - Assign each content a permanent numeric content ID, visible in the content
-  detail and setup overview.
+  and setup overviews.
+- Sort the content overview by its data columns.
 - Serve managed content through EPD2 with on-demand, shared display variants.
 - Keep layout saving responsive while display images are being computed.
 - Complete display requests from a frozen snapshot despite concurrent edits;
   retain immutable transfers until normal expiry.
-- Render Code 128, EAN-8, and EAN-13 barcodes at display resolution with sharp
-  modules, sharp pixel/monospace labels, and preserved element ordering.
+- Render Code 128, EAN-8, and EAN-13 barcodes with sharp modules and labels.
 - Passwordless sign-in with passkeys.
-- TOTP-based session elevation for Admin and Setup users for future sensitive actions.
+- TOTP-based session elevation for Admin and Setup users; logical color
+  administration requires elevation.
 - View assigned content in the setup overview.
 
-The project is under development. Weather, calendar, and news elements are
-currently placeholders. Automatic scheduled content rendering is not yet available.
-Overview previews currently show the code-free base render; the target
-specification requires separately composited QR/barcodes, which is not yet
-implemented. See the [rendering pipeline diagrams](docs/display-rendering-pipeline.md).
+The project is under development. **TODO:** weather, calendar, news and chart
+elements, and an administration interface for manual rendering. Unimplemented
+elements render labeled placeholders with a white and dark checkerboard and
+white text on a solid dark background. The dark color is the assigned color
+closest to black.
+See the [rendering pipeline](docs/display-rendering-pipeline.md).
+
+**TODO:** complete the associated rendering tests before deploying it.
 
 ## Installation
 
@@ -79,6 +89,9 @@ process queued jobs without a persistent queue worker.
 See [installation and operations](docs/installation.md) for deployment,
 scheduler, configuration details, and SQLite setup. The example configuration
 uses SQLite unless you change it.
+
+For cold-start display performance checks, see the
+[development commands](docs/development.md#display-performance-checks).
 
 ## Display API
 

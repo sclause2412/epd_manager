@@ -84,6 +84,6 @@ final class BaseRenderingFailed extends Notification implements ShouldQueue
             ->line('Content: '.$this->contentName)
             ->line('Time: '.$this->occurredAt)
             ->line('Failed attempts: '.$this->attempts)
-            ->action('View content', route('contents.show', $this->contentId));
+            ->action('View contents', route('contents.index'));
     }
 }

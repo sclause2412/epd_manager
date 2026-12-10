@@ -87,7 +87,7 @@ new class extends Component
     x-data="{ showRecoveryCodes: false }">
     <div class="space-y-2 px-6">
         <div class="flex items-center gap-2">
-            <flux:icon.lock-closed variant="outline" class="size-4" />
+            <flux:icon.lock variant="outline" class="size-4" />
             <flux:heading size="lg" level="3">{{ __('2FA recovery codes') }}</flux:heading>
         </div>
         <flux:text variant="subtle">
@@ -103,13 +103,13 @@ new class extends Component
                 {{ __('View recovery codes') }}
             </flux:button>
 
-            <flux:button x-show="showRecoveryCodes" icon="eye-slash" icon:variant="outline" variant="primary"
+            <flux:button x-show="showRecoveryCodes" icon="eye-off" icon:variant="outline" variant="primary"
                 @click="showRecoveryCodes = false" aria-expanded="true" aria-controls="recovery-codes-section">
                 {{ __('Hide recovery codes') }}
             </flux:button>
 
             @if (filled($recoveryCodes))
-                <flux:button x-show="showRecoveryCodes" icon="arrow-path" variant="filled"
+                <flux:button x-show="showRecoveryCodes" icon="refresh-cw" variant="filled"
                     wire:click="regenerateRecoveryCodes">
                     {{ __('Regenerate codes') }}
                 </flux:button>
@@ -120,7 +120,7 @@ new class extends Component
             x-bind:aria-hidden="!showRecoveryCodes">
             <div class="mt-3 space-y-3">
                 @error('recoveryCodes')
-                    <flux:callout variant="danger" icon="x-circle" heading="{{ $message }}" />
+                    <flux:callout variant="danger" icon="circle-x" heading="{{ $message }}" />
                 @enderror
 
                 @if (filled($recoveryCodes))

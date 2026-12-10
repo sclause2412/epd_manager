@@ -9,13 +9,12 @@ use Illuminate\Support\Facades\Route;
 Route::view('/', 'welcome')->name('home');
 
 Route::middleware(['auth', 'verified'])->group(function (): void {
-    Route::livewire('/display-profiles', 'pages::display-profiles.index')
-        ->middleware('can:manage-display-profiles')->name('display-profiles.index');
+    Route::view('/elevation/confirm', 'elevation-confirm')->name('elevation.confirm');
+    Route::livewire('/logical-colors', 'pages::logical-colors.index')
+        ->middleware(['can:manage-logical-colors', 'elevated'])->name('logical-colors.index');
     Route::livewire('/contents', 'pages::contents.index')->name('contents.index');
     Route::livewire('/contents/create', 'pages::contents.create')->name('contents.create');
-    Route::livewire('/contents/{content}', 'pages::contents.show')->name('contents.show');
     Route::livewire('/contents/{content}/editor', 'pages::contents.editor')->name('contents.editor');
-    Route::livewire('/contents/{content}/preview', 'pages::contents.preview')->name('contents.preview');
     Route::get('/contents/{content}/preview-image/{token}', ContentPreviewImageController::class)
         ->name('contents.preview-image');
     Route::get('/contents/{content}/uploaded-image/{asset}', ContentUploadedImageController::class)

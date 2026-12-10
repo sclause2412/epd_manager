@@ -10,13 +10,12 @@ return new class extends Migration
 {
     public function up(): void
     {
-        if (! Schema::hasTable('content_display_api_key')) {
-            Schema::create('content_display_api_key', function (Blueprint $table) {
-                $table->foreignUlid('content_id')->constrained('contents')->cascadeOnDelete();
-                $table->foreignUlid('display_api_key_id')->constrained('display_api_keys')->cascadeOnDelete();
-                $table->primary(['content_id', 'display_api_key_id'], 'content_api_key_primary');
-            });
-        }
+        Schema::create('content_display_api_key', function (Blueprint $table): void {
+            $table->foreignUlid('content_id')->constrained('contents')->cascadeOnDelete();
+            $table->foreignUlid('display_api_key_id')->constrained('display_api_keys')->cascadeOnDelete();
+            $table->timestamp('last_successful_use_at')->nullable();
+            $table->primary(['content_id', 'display_api_key_id'], 'content_api_key_primary');
+        });
     }
 
     /**

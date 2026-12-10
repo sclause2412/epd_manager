@@ -93,7 +93,7 @@ final class DisplayPalette
             }
         }
         $match = [$first, $firstDistance, $second, $secondDistance];
-        if (count($this->matches) < 4096) {
+        if (count($this->matches) < 32768) {
             $this->matches[$rgb] = $match;
         }
 

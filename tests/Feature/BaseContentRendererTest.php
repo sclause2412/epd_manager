@@ -7,14 +7,15 @@ use App\Jobs\RenderBaseContent;
 use App\Jobs\RepeatBaseRenderNotifications;
 use App\Models\BaseRenderProblem;
 use App\Models\Content;
+use App\Models\LogicalColor;
 use App\Models\User;
 use App\Notifications\BaseRenderingFailed;
 use App\Services\Images\ContentImages;
 use App\Services\Rendering\BaseContentRenderer;
 use App\Services\Rendering\BaseRenderProblems;
+use App\Services\Rendering\FinishedContentRaster;
+use App\Services\Rendering\FinishedRasterizer;
 use App\Services\Rendering\PreviewImageStore;
-use App\Services\Rendering\Raster\InterventionRasterPainter;
-use App\Services\Rendering\Raster\RasterImage;
 use App\Services\Rendering\Raster\RasterPainter;
 use Illuminate\Mail\Transport\ArrayTransport;
 use Illuminate\Notifications\SendQueuedNotifications;
@@ -30,261 +31,386 @@ use Illuminate\Support\Facades\Storage;
 use Intervention\Image\Interfaces\ImageManagerInterface;
 use Livewire\Livewire;
 
-test('a base render is stored at logical dimensions and is reused when unchanged', function (): void {
+/** @param array<string, mixed> $attributes */
+function finishedRenderingContent(array $attributes = []): Content
+{
+    LogicalColor::query()->firstOrCreate(['name' => 'white'], ['reference_hex' => '#FFFFFF']);
+    $black = LogicalColor::query()->firstOrCreate(['name' => 'black'], ['reference_hex' => '#000000']);
+    $red = LogicalColor::query()->firstOrCreate(['name' => 'red'], ['reference_hex' => '#FF0000']);
+    $content = Content::factory()->create($attributes);
+    DB::table('content_logical_color')->insert([
+        ['content_id' => $content->id, 'logical_color_id' => $black->id],
+        ['content_id' => $content->id, 'logical_color_id' => $red->id],
+    ]);
+
+    return $content;
+}
+
+function interceptFinishedRenderWrite(Closure $duringWrite): void
+{
+    $disk = Storage::disk('local');
+    $mock = Mockery::mock($disk)->makePartial();
+    $mock->shouldReceive('put')->once()->andReturnUsing(function (string $path, string $contents) use ($disk, $duringWrite): bool {
+        $duringWrite();
+
+        return $disk->put($path, $contents);
+    });
+    Storage::shouldReceive('disk')->andReturn($mock);
+}
+
+test('invalid saved render snapshots are rejected', function (array $invalid): void {
     Storage::fake('local');
-    $content = Content::factory()->create(['base_width' => 80, 'base_height' => 60, 'rotation' => 90, 'layout' => ['elements' => []]]);
+    Storage::disk('local')->put('finished.png', 'image');
+    $content = Content::factory()->make();
+    $content->finished_render_path = 'finished.png';
+    $content->finished_render_hash = str_repeat('a', 64);
+    $content->finished_render_snapshot = array_replace([
+        'width' => 10,
+        'height' => 10,
+        'rotation' => 0,
+        'palette' => ['white-id' => ['name' => 'white', 'hex' => '#FFFFFF']],
+    ], $invalid);
+
+    expect(fn () => resolve(BaseContentRenderer::class)->lastSuccessful($content))
+        ->toThrow(RuntimeException::class, 'The saved finished render is invalid.');
+})->with([
+    'zero width' => [['width' => 0]],
+    'zero height' => [['height' => 0]],
+    'negative rotation' => [['rotation' => -1]],
+    'invalid palette entry' => [['palette' => ['white-id' => ['name' => 'white']]]],
+]);
+
+test('finished raster rejects invalid element geometry', function (string $field): void {
+    $content = Content::factory()->make(['base_width' => 10, 'base_height' => 10]);
+    $palette = [
+        'white' => ['name' => 'white', 'hex' => '#FFFFFF'],
+        'black' => ['name' => 'black', 'hex' => '#000000'],
+    ];
+    $element = ['type' => 'shape', $field => 'invalid'];
+
+    expect(fn () => resolve(FinishedContentRaster::class)->render($content, [$element], $palette, []))
+        ->toThrow(RuntimeException::class, 'The content element geometry is invalid.');
+})->with(['width', 'height', 'x', 'y', 'rotation']);
+
+test('finished raster rejects invalid stroke widths', function (): void {
+    $content = Content::factory()->make(['base_width' => 10, 'base_height' => 10]);
+    $palette = [
+        'white' => ['name' => 'white', 'hex' => '#FFFFFF'],
+        'black' => ['name' => 'black', 'hex' => '#000000'],
+    ];
+    $element = ['type' => 'shape', 'settings' => ['fill_color' => 'black', 'stroke_width' => 'invalid']];
+
+    expect(fn () => resolve(FinishedContentRaster::class)->render($content, [$element], $palette, []))
+        ->toThrow(RuntimeException::class, 'The shape stroke width is invalid.');
+});
+
+test('finished raster rejects empty dimensions', function (array $dimensions): void {
+    $content = Content::factory()->make($dimensions);
+    $palette = [
+        'white' => ['name' => 'white', 'hex' => '#FFFFFF'],
+        'black' => ['name' => 'black', 'hex' => '#000000'],
+    ];
+
+    expect(fn () => resolve(FinishedContentRaster::class)->render($content, [], $palette, []))
+        ->toThrow(RuntimeException::class, 'The finished content dimensions are invalid.');
+})->with([
+    'zero width' => [['base_width' => 0, 'base_height' => 10]],
+    'zero height' => [['base_width' => 10, 'base_height' => 0]],
+]);
+
+test('a finished render is stored at logical dimensions and is reused when unchanged', function (): void {
+    Storage::fake('local');
+    $content = finishedRenderingContent(['base_width' => 80, 'base_height' => 60, 'rotation' => 90, 'layout' => ['elements' => []]]);
     $renderer = resolve(BaseContentRenderer::class);
 
-    $rendered = $renderer->render($content);
-    $path = $rendered->base_render_path;
-    $hash = $rendered->base_render_hash;
+    $renderer->render($content);
+    $rendered = $content->fresh();
+    $path = $rendered->finished_render_path;
+    $hash = $rendered->finished_render_hash;
     $image = resolve(ImageManagerInterface::class)->decodeBinary(Storage::disk('local')->get($path));
-    $again = $renderer->render($content);
+    $renderer->render($content);
+    $again = $content->fresh();
 
     expect($image->width())->toBe(80)
         ->and($image->height())->toBe(60)
         ->and($hash)->toHaveLength(64)
-        ->and($again->base_render_path)->toBe($path)
-        ->and($again->base_render_hash)->toBe($hash);
+        ->and($again->finished_render_path)->toBe($path)
+        ->and($again->finished_render_hash)->toBe($hash);
 });
 
-test('a QR-only change alters the shared content hash without drawing the code on the base image', function (): void {
+test('a QR-only change alters the finished image and its hash', function (): void {
     Storage::fake('local');
-    $content = Content::factory()->create([
-        'base_width' => 80, 'base_height' => 60,
-        'layout' => ['elements' => [['type' => 'qr', 'width' => 60, 'height' => 60, 'settings' => ['value' => 'first']]]],
-    ]);
+    $content = finishedRenderingContent(['base_width' => 80, 'base_height' => 60]);
+    $black = LogicalColor::query()->where('name', 'black')->value('id');
+    $content->update(['layout' => ['elements' => [['type' => 'qr', 'width' => 60, 'height' => 60, 'settings' => ['value' => 'first', 'color' => $black]]]]]);
     $renderer = resolve(BaseContentRenderer::class);
-    $first = $renderer->render($content);
-    $firstHash = $first->base_render_hash;
-    $firstImage = Storage::disk('local')->get($first->base_render_path);
-    $content->update(['layout' => ['elements' => [['type' => 'qr', 'width' => 60, 'height' => 60, 'settings' => ['value' => 'second']]]]]);
+    $renderer->render($content);
+    $first = $content->fresh();
+    $firstHash = $first->finished_render_hash;
+    $firstImage = Storage::disk('local')->get($first->finished_render_path);
+    $content->update(['layout' => ['elements' => [['type' => 'qr', 'width' => 60, 'height' => 60, 'settings' => ['value' => 'second', 'color' => $black]]]]]);
 
-    $second = $renderer->render($content);
+    $renderer->render($content);
+    $second = $content->fresh();
 
-    expect($second->base_render_hash)->not->toBe($firstHash)
-        ->and(Storage::disk('local')->get($second->base_render_path))->toBe($firstImage);
+    expect($second->finished_render_hash)->not->toBe($firstHash)
+        ->and(Storage::disk('local')->get($second->finished_render_path))->not->toBe($firstImage);
+});
 
-    $layers = json_decode(Storage::disk('local')->get($second->base_render_path.'.layers.json'), true, 512, JSON_THROW_ON_ERROR);
-    expect(array_filter($layers, static fn (array $layer): bool => ($layer['type'] ?? null) === 'qr'))->not->toBe([]);
+test('an element entirely outside the content does not change the finished pixels', function (): void {
+    $content = finishedRenderingContent(['base_width' => 20, 'base_height' => 20, 'layout' => ['elements' => []]]);
+    $renderer = resolve(BaseContentRenderer::class);
+    $empty = $renderer->previewSnapshot($content);
+    $black = LogicalColor::query()->where('name', 'black')->value('id');
+    $content->layout = ['elements' => [[
+        'type' => 'shape', 'x' => 100, 'y' => 100, 'width' => 10, 'height' => 10,
+        'settings' => ['shape' => 'rectangle', 'fill_color' => $black, 'stroke_width' => 0],
+    ]]];
+
+    $outside = $renderer->previewSnapshot($content);
+
+    expect($outside->hash)->toBe($empty->hash)
+        ->and($outside->png)->toBe($empty->png);
+});
+
+test('indexed uploaded images retain opaque pixels and transparent background', function (): void {
+    Storage::fake('local');
+    $content = finishedRenderingContent(['base_width' => 2, 'base_height' => 1]);
+    $image = imagecreate(2, 1);
+    $white = imagecolorallocate($image, 255, 255, 255);
+    $black = imagecolorallocate($image, 0, 0, 0);
+    imagecolortransparent($image, $white);
+    imagesetpixel($image, 0, 0, $black);
+    ob_start();
+    imagepng($image);
+    $asset = resolve(ContentImages::class)->store($content->id, ob_get_clean());
+    $content->layout = ['elements' => [[
+        'type' => 'image', 'width' => 2, 'height' => 1,
+        'settings' => ['source_type' => 'upload', 'asset' => $asset, 'dithering' => 'none'],
+    ]]];
+
+    $rendered = imagecreatefromstring(resolve(BaseContentRenderer::class)->previewSnapshot($content)->png);
+
+    expect(imagecolorat($rendered, 0, 0))->toBe(1)
+        ->and(imagecolorat($rendered, 1, 0))->toBe(0);
 });
 
 test('a barcode-only change alters the shared content hash', function (): void {
     Storage::fake('local');
-    $content = Content::factory()->create([
-        'base_width' => 80, 'base_height' => 60,
-        'layout' => ['elements' => [['type' => 'barcode', 'settings' => ['format' => 'code128', 'value' => 'first']]]],
-    ]);
+    $content = finishedRenderingContent(['base_width' => 160, 'base_height' => 60]);
+    $black = LogicalColor::query()->where('name', 'black')->value('id');
+    $content->update(['layout' => ['elements' => [['type' => 'barcode', 'width' => 160, 'height' => 60, 'settings' => ['format' => 'code128', 'value' => 'first'], 'style' => ['color' => $black]]]]]);
     $renderer = resolve(BaseContentRenderer::class);
-    $firstHash = $renderer->render($content)->base_render_hash;
+    $renderer->render($content);
+    $firstHash = $content->fresh()->finished_render_hash;
     $content->update([
         'layout' => ['elements' => [[
             'type' => 'barcode',
-            'settings' => ['format' => 'code128', 'value' => 'second'],
+            'width' => 160, 'height' => 60,
+            'settings' => ['format' => 'code128', 'value' => 'second'], 'style' => ['color' => $black],
         ]]],
     ]);
 
-    $second = $renderer->render($content);
+    $renderer->render($content);
+    $second = $content->fresh();
 
-    expect($second->base_render_hash)->not->toBe($firstHash);
+    expect($second->finished_render_hash)->not->toBe($firstHash);
 });
 
 test('unchanged static content is not rendered again', function (): void {
     Storage::fake('local');
-    $delegate = resolve(InterventionRasterPainter::class);
-    $painter = Mockery::mock(RasterPainter::class);
-    $painter->shouldReceive('canvas')->once()->andReturnUsing($delegate->canvas(...));
-    $painter->shouldReceive('readBinary')->once()->andReturnUsing($delegate->readBinary(...));
-    $this->app->instance(RasterPainter::class, $painter);
-    $content = Content::factory()->create(['base_width' => 80, 'base_height' => 60]);
+    $content = finishedRenderingContent(['base_width' => 80, 'base_height' => 60]);
+    interceptFinishedRenderWrite(fn () => null);
     $renderer = resolve(BaseContentRenderer::class);
 
-    $first = $renderer->render($content);
-    $second = $renderer->render($content);
+    $renderer->render($content);
+    $first = $content->fresh();
+    $renderer->render($content);
 
-    expect($second->base_render_hash)->toBe($first->base_render_hash);
+    expect($content->fresh()->finished_render_path)->toBe($first->finished_render_path);
+});
+
+test('checking an unchanged scheduled rendering updates its check time without replacing the image', function (): void {
+    Storage::fake('local');
+    $this->freezeTime();
+    $content = finishedRenderingContent([
+        'base_width' => 20, 'base_height' => 20,
+        'rendering_mode' => 'scheduled', 'schedule_interval' => 60,
+    ]);
+    $renderer = resolve(BaseContentRenderer::class);
+    $renderer->render($content);
+    $previous = $content->fresh();
+    $this->travel(61)->minutes();
+
+    $renderer->render($content);
+
+    $checked = $content->fresh();
+    expect($checked->finished_render_path)->toBe($previous->finished_render_path)
+        ->and($checked->finished_render_hash)->toBe($previous->finished_render_hash)
+        ->and($checked->finished_rendered_at->equalTo($previous->finished_rendered_at))->toBeTrue()
+        ->and($checked->finished_render_checked_at->toDateTimeString())->toBe(now()->toDateTimeString());
+});
+
+test('a cached preview without a stored hash is rehashed from its palette indices', function (): void {
+    $content = finishedRenderingContent(['base_width' => 20, 'base_height' => 20]);
+    $renderer = resolve(BaseContentRenderer::class);
+    $original = $renderer->previewSnapshot($content);
+    Cache::expects('get')->once()->andReturn(base64_encode($original->png));
+    Cache::expects('put')->once()->andReturnTrue();
+
+    $cached = $renderer->previewSnapshot($content);
+
+    expect($cached->png)->toBe($original->png)
+        ->and($cached->hash)->toBe($original->hash);
 });
 
 test('base image computation does not hold a content transaction or overwrite concurrent metadata edits', function (): void {
     Storage::fake('local');
-    $content = Content::factory()->create(['base_width' => 20, 'base_height' => 20]);
+    $content = finishedRenderingContent(['base_width' => 20, 'base_height' => 20]);
     $level = DB::transactionLevel();
-    $delegate = resolve(InterventionRasterPainter::class);
-    $painter = Mockery::mock(RasterPainter::class);
-    $painter->shouldReceive('canvas')->once()->andReturnUsing(function (int $width, int $height, bool $transparent) use ($content, $level, $delegate): RasterImage {
+    interceptFinishedRenderWrite(function () use ($content, $level): void {
         expect(DB::transactionLevel())->toBe($level);
         Content::query()->findOrFail($content->id)->update(['name' => 'Edited while rendering']);
-
-        return $delegate->canvas($width, $height, $transparent);
     });
-    $painter->shouldReceive('readBinary')->andReturnUsing($delegate->readBinary(...));
-    $this->app->instance(RasterPainter::class, $painter);
 
-    $rendered = resolve(BaseContentRenderer::class)->render($content);
+    resolve(BaseContentRenderer::class)->render($content);
 
-    expect($rendered->name)->toBe('Edited while rendering')
-        ->and($content->refresh()->base_render_hash)->toBe($rendered->base_render_hash);
+    expect($content->fresh()->name)->toBe('Edited while rendering')
+        ->and($content->fresh()->finished_render_hash)->toHaveLength(64);
 });
 
 test('base renders discard results when render inputs change during computation', function (): void {
     Storage::fake('local');
-    $content = Content::factory()->create(['base_width' => 20, 'base_height' => 20]);
-    $previous = resolve(BaseContentRenderer::class)->render($content);
-    $oldPath = $previous->base_render_path;
-    $oldHash = $previous->base_render_hash;
+    $content = finishedRenderingContent(['base_width' => 20, 'base_height' => 20]);
+    resolve(BaseContentRenderer::class)->render($content);
+    $previous = $content->fresh();
+    $oldPath = $previous->finished_render_path;
+    $oldHash = $previous->finished_render_hash;
     $content->update(['base_width' => 21]);
-    $delegate = resolve(InterventionRasterPainter::class);
-    $painter = Mockery::mock(RasterPainter::class);
-    $painter->shouldReceive('canvas')->once()->andReturnUsing(function (int $width, int $height, bool $transparent) use ($content, $delegate): RasterImage {
+    interceptFinishedRenderWrite(function () use ($content): void {
         Content::query()->findOrFail($content->id)->update(['base_width' => 22]);
-
-        return $delegate->canvas($width, $height, $transparent);
     });
-    $painter->shouldReceive('readBinary')->andReturnUsing($delegate->readBinary(...));
-    $this->app->instance(RasterPainter::class, $painter);
 
     expect(fn () => resolve(BaseContentRenderer::class)->render($content))
-        ->toThrow(RuntimeException::class, 'The content changed while its base rendering was being generated.');
+        ->toThrow(RuntimeException::class, 'The content changed while its rendering was being generated.');
     expect($content->refresh()->base_width)->toBe(22)
-        ->and($content->base_render_path)->toBe($oldPath)
-        ->and($content->base_render_hash)->toBe($oldHash);
-    Storage::disk()->assertExists([$oldPath, $oldPath.'.layers.json']);
+        ->and($content->finished_render_path)->toBe($oldPath)
+        ->and($content->finished_render_hash)->toBe($oldHash);
+    Storage::disk()->assertExists($oldPath);
 });
 
-test('display snapshots retain frozen inputs and only publish a still-current base', function (string $change): void {
+test('display snapshots retain frozen inputs without publishing stale output', function (string $change): void {
     Storage::fake('local');
-    $content = Content::factory()->create(['base_width' => 20, 'base_height' => 20, 'dithering' => 'ordered']);
-    $previous = resolve(BaseContentRenderer::class)->render($content);
-    $oldPath = $previous->base_render_path;
+    $content = finishedRenderingContent(['base_width' => 20, 'base_height' => 20]);
+    resolve(BaseContentRenderer::class)->render($content);
+    $oldPath = $content->fresh()->finished_render_path;
     $content->update(['base_width' => 21]);
-    $delegate = resolve(InterventionRasterPainter::class);
-    $painter = Mockery::mock(RasterPainter::class);
-    $painter->shouldReceive('canvas')->once()->andReturnUsing(function (int $width, int $height, bool $transparent) use ($content, $delegate, $change): RasterImage {
-        Content::query()->findOrFail($content->id)->update($change === 'dimensions' ? ['base_width' => 22] : ['dithering' => 'none']);
-
-        return $delegate->canvas($width, $height, $transparent);
+    interceptFinishedRenderWrite(function () use ($content, $change): void {
+        Content::query()->findOrFail($content->id)->update($change === 'dimensions' ? ['base_width' => 22] : ['language' => 'de']);
     });
-    $painter->shouldReceive('readBinary')->andReturnUsing($delegate->readBinary(...));
-    $this->app->instance(RasterPainter::class, $painter);
 
     $snapshot = resolve(BaseContentRenderer::class)->displaySnapshot($content);
 
     expect($snapshot->content->base_width)->toBe(21)
-        ->and($snapshot->content->dithering)->toBe('ordered')
-        ->and($delegate->readBinary($snapshot->png)->width())->toBe(21);
+        ->and($snapshot->content->language)->toBe('en')
+        ->and(resolve(RasterPainter::class)->readBinary($snapshot->png)->width())->toBe(21);
     $content->refresh();
     if ($change === 'dimensions') {
-        expect($content->base_width)->toBe(22)
-            ->and($content->base_render_path)->toBe($oldPath);
+        expect($content->base_width)->toBe(22);
     } else {
-        expect($content->dithering)->toBe('none')
-            ->and($content->base_render_path)->not->toBe($oldPath);
+        expect($content->language)->toBe('de');
     }
-})->with(['dimensions', 'dithering']);
+    expect($content->finished_render_path)->toBe($oldPath);
+})->with(['dimensions', 'language']);
 
-test('changed render inputs reuse the existing image when the rendered pixels are unchanged', function (): void {
+test('changed render inputs preserve the output hash when rendered pixels are unchanged', function (): void {
     Storage::fake('local');
-    $image = Mockery::mock(RasterImage::class);
-    $image->shouldReceive('png')->andReturn("\x89PNG\r\n\x1a\nsame-png");
-    $image->shouldReceive('width')->andReturn(1);
-    $image->shouldReceive('height')->andReturn(1);
-    $image->shouldReceive('rgb')->andReturn(0);
-    $image->shouldReceive('insert');
-    $painter = Mockery::mock(RasterPainter::class);
-    $painter->shouldReceive('canvas')->andReturn($image);
-    $painter->shouldReceive('shape');
-    $painter->shouldReceive('readBinary')->andReturn($image);
-    $this->app->instance(RasterPainter::class, $painter);
-    $content = Content::factory()->create([
-        'base_width' => 1,
-        'base_height' => 1,
-        'layout' => ['elements' => [[
-            'type' => 'shape', 'width' => 1, 'height' => 1,
-            'settings' => ['fill_color' => 'black', 'stroke_width' => 0],
-        ]]],
-    ]);
+    $content = finishedRenderingContent(['base_width' => 1, 'base_height' => 1, 'layout' => ['elements' => []]]);
     $renderer = resolve(BaseContentRenderer::class);
-    $first = $renderer->render($content);
-    $content->update([
-        'layout' => ['elements' => [[
-            'type' => 'shape', 'width' => 1, 'height' => 1,
-            'settings' => ['fill_color' => 'red', 'stroke_width' => 0],
-        ]]],
-    ]);
+    $renderer->render($content);
+    $first = $content->fresh();
+    $content->update(['layout' => ['elements' => [['type' => 'text', 'enabled' => false]]]]);
 
-    $second = $renderer->render($content);
+    $renderer->render($content);
+    $second = $content->fresh();
 
-    expect($second->base_render_path)->toBe($first->base_render_path)
-        ->and($second->base_render_hash)->toBe($first->base_render_hash)
-        ->and($second->base_render_input_hash)->not->toBe($first->base_render_input_hash);
+    expect($second->finished_render_hash)->toBe($first->finished_render_hash)
+        ->and($second->finished_render_input_hash)->not->toBe($first->finished_render_input_hash);
 });
 
 test('empty QR and barcode elements do not change the base content hash', function (): void {
     Storage::fake('local');
-    $emptyContent = Content::factory()->create(['base_width' => 20, 'base_height' => 20, 'layout' => ['elements' => []]]);
-    $emptyCodeContent = Content::factory()->create([
+    $emptyContent = finishedRenderingContent(['base_width' => 20, 'base_height' => 20, 'layout' => ['elements' => []]]);
+    $black = LogicalColor::query()->where('name', 'black')->value('id');
+    $emptyCodeContent = finishedRenderingContent([
         'base_width' => 20,
         'base_height' => 20,
         'layout' => ['elements' => [
-            ['type' => 'qr', 'settings' => ['value' => '']],
-            ['type' => 'barcode', 'settings' => ['value' => '']],
+            ['type' => 'qr', 'settings' => ['value' => '', 'color' => $black]],
+            ['type' => 'barcode', 'settings' => ['value' => ''], 'style' => ['color' => $black]],
         ]],
     ]);
     $renderer = resolve(BaseContentRenderer::class);
 
-    $emptyHash = $renderer->render($emptyContent)->base_render_hash;
-    $emptyCodeHash = $renderer->render($emptyCodeContent)->base_render_hash;
+    $renderer->render($emptyContent);
+    $renderer->render($emptyCodeContent);
+    $emptyHash = $emptyContent->fresh()->finished_render_hash;
+    $emptyCodeHash = $emptyCodeContent->fresh()->finished_render_hash;
 
     expect($emptyCodeHash)->toBe($emptyHash);
 });
 
-test('an unpublished base render file is removed if saving its path fails', function (): void {
+test('an unpublished finished render file is removed if saving its path fails', function (): void {
     Storage::fake('local');
-    $content = Content::factory()->create(['base_width' => 20, 'base_height' => 20]);
+    $content = finishedRenderingContent(['base_width' => 20, 'base_height' => 20]);
     Content::saving(function (Content $candidate): void {
-        throw_if($candidate->isDirty('base_render_path'), RuntimeException::class, 'Base render metadata could not be saved.');
+        throw_if($candidate->isDirty('finished_render_path'), RuntimeException::class, 'Finished render metadata could not be saved.');
     });
 
     expect(fn () => resolve(BaseContentRenderer::class)->render($content))
-        ->toThrow(RuntimeException::class, 'Base render metadata could not be saved.');
+        ->toThrow(RuntimeException::class, 'Finished render metadata could not be saved.');
 
-    expect(Storage::disk('local')->allFiles('base-renders'))->toBe([])
-        ->and($content->refresh()->base_render_path)->toBeNull();
+    expect(Storage::disk('local')->allFiles('finished-renders'))->toBe([])
+        ->and($content->refresh()->finished_render_path)->toBeNull();
 });
 
-test('changing normal foreground layers changes the shared hash even when base pixels stay identical', function (): void {
+test('changing foreground elements changes the finished image and hash', function (): void {
     Storage::fake('local');
-    $shape = ['type' => 'shape', 'width' => 140, 'height' => 40, 'settings' => ['fill_color' => 'red', 'stroke_width' => 0]];
-    $barcode = ['type' => 'barcode', 'width' => 140, 'height' => 40, 'settings' => ['value' => 'A']];
-    $content = Content::factory()->create([
-        'base_width' => 140, 'base_height' => 40,
-        'layout' => ['elements' => [$shape, $barcode, $shape]],
-    ]);
+    $content = finishedRenderingContent(['base_width' => 140, 'base_height' => 40]);
+    $red = LogicalColor::query()->where('name', 'red')->value('id');
+    $black = LogicalColor::query()->where('name', 'black')->value('id');
+    $shape = ['type' => 'shape', 'width' => 140, 'height' => 40, 'settings' => ['fill_color' => $red, 'stroke_width' => 0]];
+    $barcode = ['type' => 'barcode', 'width' => 140, 'height' => 40, 'settings' => ['value' => 'A'], 'style' => ['color' => $black]];
+    $content->update(['layout' => ['elements' => [$shape, $barcode, $shape]]]);
     $renderer = resolve(BaseContentRenderer::class);
-    $first = $renderer->render($content);
-    $hash = $first->base_render_hash;
-    $png = Storage::disk()->get($first->base_render_path);
+    $renderer->render($content);
+    $first = $content->fresh();
+    $hash = $first->finished_render_hash;
+    $png = Storage::disk()->get($first->finished_render_path);
     $content->update(['layout' => ['elements' => [$shape, $barcode]]]);
 
-    $second = $renderer->render($content);
+    $renderer->render($content);
+    $second = $content->fresh();
 
-    expect(Storage::disk()->get($second->base_render_path))->toBe($png)
-        ->and($second->base_render_hash)->not->toBe($hash);
+    expect(Storage::disk()->get($second->finished_render_path))->not->toBe($png)
+        ->and($second->finished_render_hash)->not->toBe($hash);
 });
 
-test('missing display layers are rebuilt alongside an existing base render', function (): void {
+test('a missing finished render is rebuilt with the same hash', function (): void {
     Storage::fake('local');
-    $content = Content::factory()->create(['base_width' => 20, 'base_height' => 20]);
+    $content = finishedRenderingContent(['base_width' => 20, 'base_height' => 20]);
     $renderer = resolve(BaseContentRenderer::class);
-    $first = $renderer->render($content);
-    $oldPath = $first->base_render_path;
-    Storage::disk()->delete($oldPath.'.layers.json');
+    $renderer->render($content);
+    $first = $content->fresh();
+    $oldPath = $first->finished_render_path;
+    Storage::disk()->delete($oldPath);
 
-    $second = $renderer->render($content);
+    $renderer->render($content);
+    $second = $content->fresh();
 
-    expect($second->base_render_path)->not->toBe($oldPath)
-        ->and($second->base_render_hash)->toBe($first->base_render_hash);
-    Storage::disk()->assertExists($second->base_render_path.'.layers.json');
+    expect($second->finished_render_path)->not->toBe($oldPath)
+        ->and($second->finished_render_hash)->toBe($first->finished_render_hash);
+    Storage::disk()->assertExists($second->finished_render_path);
     Storage::disk()->assertMissing($oldPath);
 });
 
@@ -292,17 +418,17 @@ test('time-dependent content is rendered again when its displayed date changes',
     Storage::fake('local');
     config(['app.timezone' => 'UTC']);
     $this->travelTo(Date::parse('2026-03-02 12:00:00', 'UTC'));
-    $content = Content::factory()->create([
-        'base_width' => 300, 'base_height' => 80,
-        'layout' => ['elements' => [['type' => 'datetime', 'width' => 300, 'height' => 80]]],
-    ]);
+    $content = finishedRenderingContent(['base_width' => 300, 'base_height' => 80]);
+    $black = LogicalColor::query()->where('name', 'black')->value('id');
+    $content->update(['layout' => ['elements' => [['type' => 'datetime', 'width' => 300, 'height' => 80, 'style' => ['color' => $black]]]]]);
     $renderer = resolve(BaseContentRenderer::class);
-    $firstHash = $renderer->render($content)->base_render_hash;
+    $renderer->render($content);
+    $firstHash = $content->fresh()->finished_render_hash;
 
     $this->travelTo(Date::parse('2026-03-03 12:00:00', 'UTC'));
-    $second = $renderer->render($content);
+    $renderer->render($content);
 
-    expect($second->base_render_hash)->not->toBe($firstHash);
+    expect($content->fresh()->finished_render_hash)->not->toBe($firstHash);
 });
 
 test('unchanged resolved date and uploaded image are reused without rendering again', function (): void {
@@ -310,70 +436,68 @@ test('unchanged resolved date and uploaded image are reused without rendering ag
     config(['app.timezone' => 'UTC']);
     $this->travelTo(Date::parse('2026-03-02 12:00:00', 'UTC'));
     $painter = resolve(RasterPainter::class);
-    $content = Content::factory()->create(['base_width' => 80, 'base_height' => 60]);
+    $content = finishedRenderingContent(['base_width' => 80, 'base_height' => 60]);
+    $black = LogicalColor::query()->where('name', 'black')->value('id');
     $path = resolve(ContentImages::class)->store($content->id, $painter->canvas(4, 4, false)->png());
     $content->update(['layout' => ['elements' => [
-        ['type' => 'datetime'],
+        ['type' => 'datetime', 'style' => ['color' => $black]],
         ['type' => 'image', 'settings' => ['asset' => $path]],
     ]]]);
-    $first = resolve(BaseContentRenderer::class)->render($content);
-    $hash = $first->base_render_hash;
+    resolve(BaseContentRenderer::class)->render($content);
+    $first = $content->fresh();
+    $hash = $first->finished_render_hash;
 
     $this->travelTo(Date::parse('2026-03-02 18:00:00', 'UTC'));
     $this->app->instance(RasterPainter::class, Mockery::mock(RasterPainter::class));
-    $second = resolve(BaseContentRenderer::class)->render($content);
+    resolve(BaseContentRenderer::class)->render($content);
+    $second = $content->fresh();
 
-    expect($second->base_render_hash)->toBe($hash)
-        ->and($second->base_render_path)->toBe($first->base_render_path);
+    expect($second->finished_render_hash)->toBe($hash)
+        ->and($second->finished_render_path)->toBe($first->finished_render_path);
 });
 
 test('changes to an uploaded image at the same path change the base rendering', function (): void {
     Storage::fake('local');
     $painter = resolve(RasterPainter::class);
-    $content = Content::factory()->create(['base_width' => 20, 'base_height' => 20]);
+    $content = finishedRenderingContent(['base_width' => 20, 'base_height' => 20]);
     $path = resolve(ContentImages::class)->store($content->id, $painter->canvas(4, 4, false)->png());
     $content->update(['layout' => ['elements' => [['type' => 'image', 'width' => 20, 'height' => 20, 'settings' => ['asset' => $path]]]]]);
-    $firstHash = resolve(BaseContentRenderer::class)->render($content)->base_render_hash;
+    resolve(BaseContentRenderer::class)->render($content);
+    $firstHash = $content->fresh()->finished_render_hash;
     $image = $painter->canvas(4, 4, false);
     $painter->shape($image, 'rectangle', '#FF0000', '#FF0000', 0, []);
     Storage::disk('local')->put($path, $image->png());
 
-    $second = resolve(BaseContentRenderer::class)->render($content);
+    resolve(BaseContentRenderer::class)->render($content);
 
-    expect($second->base_render_hash)->not->toBe($firstHash);
+    expect($content->fresh()->finished_render_hash)->not->toBe($firstHash);
 });
 
-test('normal image layers around codes retain the resolved image snapshot', function (): void {
+test('finished images retain the resolved image snapshot alongside codes', function (): void {
     Storage::fake('local');
     $painter = resolve(RasterPainter::class);
-    $content = Content::factory()->create(['base_width' => 80, 'base_height' => 60]);
+    $content = finishedRenderingContent(['base_width' => 80, 'base_height' => 60]);
+    $black = LogicalColor::query()->where('name', 'black')->value('id');
     $image = $painter->canvas(4, 4, false);
     $painter->shape($image, 'rectangle', 'red', 'red', 0, []);
     $path = resolve(ContentImages::class)->store($content->id, $image->png());
     $content->update(['layout' => ['elements' => [
-        ['type' => 'qr', 'width' => 60, 'height' => 60, 'settings' => ['value' => 'snapshot']],
+        ['type' => 'qr', 'width' => 60, 'height' => 60, 'settings' => ['value' => 'snapshot', 'color' => $black]],
         ['type' => 'image', 'x' => 60, 'width' => 20, 'height' => 60, 'settings' => ['asset' => $path, 'mode' => 'fill']],
     ]]]);
 
     $snapshot = resolve(BaseContentRenderer::class)->displaySnapshot($content);
     Storage::disk()->put($path, $painter->canvas(4, 4, false)->png());
 
-    expect(array_column($snapshot->layers, 'type'))->toBe(['qr', 'raster']);
-    $layer = $painter->readBinary(base64_decode($snapshot->layers[1]['png'], true));
     $base = $painter->readBinary($snapshot->png);
-    expect($layer->rgb(70, 30))->toBe(0xFF0000)
-        ->and($base->rgb(70, 30))->toBe(0xFF0000)
-        ->and($base->rgb(10, 30))->toBe(0xFFFFFF);
-    $decoded = resolve(ImageManagerInterface::class)->decodeBinary($layer->png());
-    expect($decoded->colorAt(10, 30)->isClear())->toBeTrue();
-    $stored = json_decode(Storage::disk()->get($content->refresh()->base_render_path.'.layers.json'), true, 512, JSON_THROW_ON_ERROR);
-    expect($stored)->toBe($snapshot->layers);
+    expect($base->rgb(70, 30))->toBe(0xFF0000)
+        ->and(Storage::disk()->get($content->fresh()->finished_render_path))->toBe($snapshot->png);
 });
 
 test('a stale external image is reused without rendering and still reports its warning', function (): void {
     Storage::fake('local');
     Http::preventStrayRequests();
-    $content = Content::factory()->create(['base_width' => 80, 'base_height' => 60]);
+    $content = finishedRenderingContent(['base_width' => 80, 'base_height' => 60]);
     $url = 'http://127.0.0.1/image.png';
     $png = resolve(RasterPainter::class)->canvas(4, 4, false)->png();
     $key = 'external-image:'.hash('sha256', $url.':80:60');
@@ -381,30 +505,29 @@ test('a stale external image is reused without rendering and still reports its w
     Cache::forever("$key:$version:0", base64_encode($png));
     Cache::forever($key, ['version' => $version, 'parts' => 1, 'checked_at' => time() - 3601]);
     $content->update(['layout' => ['elements' => [['type' => 'image', 'settings' => ['source_type' => 'url', 'url' => $url]]]]]);
-    $first = resolve(BaseContentRenderer::class)->render($content);
-    $path = $first->base_render_path;
+    resolve(BaseContentRenderer::class)->render($content);
+    $path = $content->fresh()->finished_render_path;
     $this->app->instance(RasterPainter::class, Mockery::mock(RasterPainter::class));
     $renderer = resolve(BaseContentRenderer::class);
 
-    $second = $renderer->render($content);
+    $renderer->render($content);
 
-    expect($second->base_render_path)->toBe($path)
+    expect($content->fresh()->finished_render_path)->toBe($path)
         ->and($renderer->warnings())->toContain('The image URL resolves to a non-public address.');
     Http::assertNothingSent();
 });
 
 test('base coordinates remain unrotated regardless of display rotation', function (int $rotation): void {
     Storage::fake('local');
-    $content = Content::factory()->create([
-        'base_width' => 6, 'base_height' => 4, 'rotation' => $rotation,
-        'layout' => ['elements' => [[
-            'type' => 'shape', 'x' => 0, 'y' => 0, 'width' => 1, 'height' => 1,
-            'settings' => ['fill_color' => '#FF0000', 'stroke_width' => 0],
-        ]]],
-    ]);
+    $content = finishedRenderingContent(['base_width' => 6, 'base_height' => 4, 'rotation' => $rotation]);
+    $red = LogicalColor::query()->where('name', 'red')->value('id');
+    $content->update(['layout' => ['elements' => [[
+        'type' => 'shape', 'x' => 0, 'y' => 0, 'width' => 1, 'height' => 1,
+        'settings' => ['fill_color' => $red, 'stroke_width' => 0],
+    ]]]]);
 
-    $rendered = resolve(BaseContentRenderer::class)->render($content);
-    $image = resolve(ImageManagerInterface::class)->decodeBinary(Storage::disk('local')->get($rendered->base_render_path));
+    resolve(BaseContentRenderer::class)->render($content);
+    $image = resolve(ImageManagerInterface::class)->decodeBinary(Storage::disk('local')->get($content->fresh()->finished_render_path));
 
     expect($image->width())->toBe(6)
         ->and($image->height())->toBe(4)
@@ -418,20 +541,22 @@ test('base coordinates remain unrotated regardless of display rotation', functio
 
 test('rotation changes the shared hash without rotating the base image', function (): void {
     Storage::fake('local');
-    $content = Content::factory()->create(['base_width' => 80, 'base_height' => 60, 'rotation' => 0]);
+    $content = finishedRenderingContent(['base_width' => 80, 'base_height' => 60, 'rotation' => 0]);
     $renderer = resolve(BaseContentRenderer::class);
-    $first = $renderer->render($content);
-    $hash = $first->base_render_hash;
-    $image = Storage::disk('local')->get($first->base_render_path);
+    $renderer->render($content);
+    $first = $content->fresh();
+    $hash = $first->finished_render_hash;
+    $image = Storage::disk('local')->get($first->finished_render_path);
     $content->update(['rotation' => 90]);
 
-    $second = $renderer->render($content);
+    $renderer->render($content);
+    $second = $content->fresh();
 
-    expect($second->base_render_hash)->not->toBe($hash)
-        ->and(Storage::disk('local')->get($second->base_render_path))->toBe($image);
+    expect($second->finished_render_hash)->not->toBe($hash)
+        ->and(Storage::disk('local')->get($second->finished_render_path))->toBe($image);
 });
 
-test('editor and final previews both keep the portrait content orientation', function (): void {
+test('editor preview keeps the portrait content orientation', function (): void {
     $editor = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create(['base_width' => 48, 'base_height' => 80, 'rotation' => 90, 'layout' => ['elements' => []]]);
     $content->users()->attach($editor);
@@ -441,62 +566,54 @@ test('editor and final previews both keep the portrait content orientation', fun
     $decoder = resolve(ImageManagerInterface::class);
     $preview = $decoder->decodeBinary($images->get($content->id, $editor->id, $view->get('renderedPreviewToken')));
 
-    $view->call('openFinalView')->assertHasNoErrors();
-    $final = $decoder->decodeBinary($images->get($content->id, $editor->id, $view->get('renderedPreviewToken')));
-
     expect($preview->width())->toBe(48)
-        ->and($preview->height())->toBe(80)
-        ->and($final->width())->toBe(48)
-        ->and($final->height())->toBe(80);
+        ->and($preview->height())->toBe(80);
 });
 
 test('a failed base render retains the last successful image and hash', function (): void {
     Storage::fake('local');
-    $content = Content::factory()->create(['base_width' => 80, 'base_height' => 60]);
+    $content = finishedRenderingContent(['base_width' => 80, 'base_height' => 60]);
     $renderer = resolve(BaseContentRenderer::class);
-    $first = $renderer->render($content);
-    $path = $first->base_render_path;
-    $hash = $first->base_render_hash;
-    $content->update(['layout' => ['elements' => [['type' => 'weather']]]]);
+    $renderer->render($content);
+    $first = $content->fresh();
+    $path = $first->finished_render_path;
+    $hash = $first->finished_render_hash;
+    $content->update(['layout' => ['elements' => [['type' => 'invalid']]]]);
 
     expect(fn () => $renderer->render($content))->toThrow(RuntimeException::class);
-    expect($content->refresh()->base_render_path)->toBe($path)
-        ->and($content->base_render_hash)->toBe($hash);
+    expect($content->refresh()->finished_render_path)->toBe($path)
+        ->and($content->finished_render_hash)->toBe($hash);
     Storage::disk('local')->assertExists($path);
 });
 
-test('only an assigned editor can request a base rendering', function (): void {
+test('deleting content removes its finished rendering and overview preview', function (): void {
     Storage::fake('local');
-    $editor = User::factory()->create(['permission_edit' => true]);
-    $other = User::factory()->create(['permission_edit' => true]);
-    $viewer = User::factory()->create(['permission_setup' => true]);
-    $content = Content::factory()->create(['base_width' => 80, 'base_height' => 60]);
-    $content->users()->attach([$editor->id, $viewer->id]);
+    $content = finishedRenderingContent(['base_width' => 20, 'base_height' => 20]);
+    resolve(BaseContentRenderer::class)->render($content);
+    $renderPath = $content->fresh()->finished_render_path;
+    $overviewPath = $content->overviewPreviewPath();
+    Storage::disk('local')->put($overviewPath, 'overview');
 
-    Livewire::actingAs($other)->test('pages::contents.show', ['content' => $content])->assertForbidden();
-    Livewire::actingAs($viewer)->test('pages::contents.show', ['content' => $content])
-        ->assertDontSee(__('Render base'))
-        ->call('renderBase')->assertForbidden();
-    Livewire::actingAs($editor)->test('pages::contents.show', ['content' => $content])
-        ->call('renderBase')->assertHasNoErrors();
+    DB::transaction(fn () => $content->delete());
 
-    expect($content->refresh()->base_render_hash)->toHaveLength(64);
+    Storage::disk('local')->assertMissing($renderPath);
+    Storage::disk('local')->assertMissing($overviewPath);
+    $this->assertModelMissing($content);
 });
 
-test('a normal queue worker processes a manually requested base render', function (): void {
+test('rolling back content deletion retains its finished rendering', function (): void {
     Storage::fake('local');
-    config(['queue.default' => 'database']);
-    $editor = User::factory()->create(['permission_edit' => true]);
-    $content = Content::factory()->create(['base_width' => 80, 'base_height' => 60]);
-    $content->users()->attach($editor);
+    $content = finishedRenderingContent(['base_width' => 20, 'base_height' => 20]);
+    resolve(BaseContentRenderer::class)->render($content);
+    $renderPath = $content->fresh()->finished_render_path;
 
-    Livewire::actingAs($editor)->test('pages::contents.show', ['content' => $content])
-        ->call('renderBase')
-        ->assertSee(__('Base rendering is queued or running.'));
-    Artisan::call('queue:work', ['--once' => true, '--queue' => 'normal']);
+    expect(fn () => DB::transaction(function () use ($content): void {
+        $content->delete();
+        throw new RuntimeException('Roll back deletion.');
+    }))->toThrow(RuntimeException::class, 'Roll back deletion.');
 
-    expect($content->refresh()->base_render_status)->toBe('completed')
-        ->and($content->base_render_hash)->toHaveLength(64);
+    Storage::disk('local')->assertExists($renderPath);
+    $this->assertDatabaseHas('contents', ['id' => $content->id]);
 });
 
 test('a base render queue job ignores deleted content', function (): void {
@@ -510,71 +627,28 @@ test('a base render queue job ignores deleted content', function (): void {
     expect(BaseRenderProblem::query()->count())->toBe(0);
 });
 
+test('base render jobs use the configured attempts and exponential backoff', function (): void {
+    config(['rendering.tries' => 5, 'rendering.backoff_seconds' => 30]);
+    $job = new RenderBaseContent('01J00000000000000000000000', 'request-id');
+
+    expect($job->tries())->toBe(5)
+        ->and($job->backoff())->toBe([30, 60, 120, 240])
+        ->and($job->queue)->toBe('normal');
+});
+
 test('a superseded base render job does not overwrite the current request status', function (): void {
     Storage::fake('local');
-    $content = Content::factory()->create([
+    $content = finishedRenderingContent([
         'base_width' => 20,
         'base_height' => 20,
-        'base_render_request_id' => 'current-request',
-        'base_render_status' => 'completed',
+        'finished_render_request_id' => 'current-request',
+        'finished_render_status' => 'completed',
     ]);
     $job = new RenderBaseContent($content->id, 'superseded-request');
 
     $job->handle(resolve(BaseContentRenderer::class), resolve(BaseRenderProblems::class));
 
-    expect($content->refresh()->base_render_status)->toBe('completed');
-});
-
-test('a normal rendering failure is notified only after all three queued attempts', function (): void {
-    Notification::fake();
-    config(['queue.default' => 'database']);
-    $this->travelTo(Date::parse('2026-03-02 12:00:00', 'UTC'));
-    $admin = User::factory()->create(['permission_admin' => true]);
-    $content = Content::factory()->create([
-        'base_width' => 80, 'base_height' => 60,
-        'layout' => ['elements' => [['type' => 'weather']]],
-    ]);
-
-    Livewire::actingAs($admin)->test('pages::contents.show', ['content' => $content])->call('renderBase');
-    Artisan::call('queue:work', ['--once' => true, '--queue' => 'normal']);
-    Notification::assertNotSentTo($admin, BaseRenderingFailed::class);
-    $this->travel(61)->seconds();
-    Artisan::call('queue:work', ['--once' => true, '--queue' => 'normal']);
-    Notification::assertNotSentTo($admin, BaseRenderingFailed::class);
-    $this->travel(121)->seconds();
-    Artisan::call('queue:work', ['--once' => true, '--queue' => 'normal']);
-
-    Notification::assertSentTo($admin, BaseRenderingFailed::class, fn (BaseRenderingFailed $notification) => $notification->attempts === 3);
-    expect($content->refresh()->base_render_status)->toBe('failed');
-});
-
-test('a base render failure is reported to an editor without replacing the previous output', function (): void {
-    Storage::fake('local');
-    Notification::fake();
-    $editor = User::factory()->create(['permission_edit' => true]);
-    $content = Content::factory()->create(['base_width' => 80, 'base_height' => 60]);
-    $content->users()->attach($editor);
-    $hash = resolve(BaseContentRenderer::class)->render($content)->base_render_hash;
-    $component = Livewire::actingAs($editor)->test('pages::contents.show', ['content' => $content])
-        ->call('renderBase')
-        ->assertSee(__('Base rendering completed.'));
-    Queue::fake([RenderBaseContent::class]);
-    $content->update(['layout' => ['elements' => [['type' => 'weather']]]]);
-
-    $component
-        ->call('renderBase')
-        ->assertSee(__('Base rendering is queued or running.'));
-    $job = new RenderBaseContent($content->id, $content->refresh()->base_render_request_id);
-    expect(fn () => $job->handle(resolve(BaseContentRenderer::class), resolve(BaseRenderProblems::class)))
-        ->toThrow(RuntimeException::class);
-    $job->failed(new RuntimeException('Render failed.'));
-    $component
-        ->call('refreshRenderStatus')
-        ->assertSee(__('The base rendering failed. Any previous successful rendering was retained.'))
-        ->assertDontSee(__('Base rendering completed.'));
-
-    expect($content->refresh()->base_render_hash)->toBe($hash);
-    Queue::assertPushedOn('normal', RenderBaseContent::class);
+    expect($content->refresh()->finished_render_status)->toBe('completed');
 });
 
 test('exhausted rendering failures notify only administrators and assigned editors and recover after success', function (): void {
@@ -584,10 +658,10 @@ test('exhausted rendering failures notify only administrators and assigned edito
     $editor = User::factory()->create(['permission_edit' => true]);
     $other = User::factory()->create(['permission_edit' => true]);
     $viewer = User::factory()->create(['permission_setup' => true]);
-    $content = Content::factory()->create(['base_width' => 80, 'base_height' => 60]);
+    $content = finishedRenderingContent(['base_width' => 80, 'base_height' => 60]);
     $content->users()->attach([$editor->id, $viewer->id]);
     $job = new RenderBaseContent($content->id, 'request-id');
-    $content->base_render_request_id = 'request-id';
+    $content->finished_render_request_id = 'request-id';
     $content->save();
 
     $job->failed(new RuntimeException('failure'));
@@ -660,57 +734,81 @@ test('a superseded rendering failure cannot replace a newer request status or no
     Notification::fake();
     $admin = User::factory()->create(['permission_admin' => true]);
     $content = Content::factory()->create();
-    $content->base_render_request_id = 'new-request';
-    $content->base_render_status = 'completed';
+    $content->finished_render_request_id = 'new-request';
+    $content->finished_render_status = 'completed';
     $content->save();
     $oldJob = new RenderBaseContent($content->id, 'old-request');
 
     $oldJob->failed(new RuntimeException('failure'));
 
-    expect($content->refresh()->base_render_status)->toBe('completed')
+    expect($content->refresh()->finished_render_status)->toBe('completed')
         ->and(BaseRenderProblem::query()->where('content_id', $content->id)->exists())->toBeFalse();
     Notification::assertNotSentTo($admin, BaseRenderingFailed::class);
 });
 
-test('a base render exceeding 50 MiB immediately notifies administrators before retries are exhausted', function (): void {
+test('an exhausted base render size failure marks the request failed and notifies administrators critically', function (): void {
+    Notification::fake();
+    $admin = User::factory()->create(['permission_admin' => true]);
+    $content = Content::factory()->create();
+    $content->finished_render_request_id = 'request-id';
+    $content->save();
+    $job = new RenderBaseContent($content->id, 'request-id');
+
+    $job->failed(new BaseRenderSizeExceeded('The finished rendering exceeds the limit.'));
+
+    expect($content->refresh()->finished_render_status)->toBe('failed')
+        ->and(BaseRenderProblem::query()->where('content_id', $content->id)->sole()->critical)->toBeTrue();
+    Notification::assertSentTo($admin, BaseRenderingFailed::class, fn (BaseRenderingFailed $notification) => $notification->critical);
+});
+
+test('an oversized base render immediately notifies administrators and retains the previous output', function (): void {
     Storage::fake('local');
     Notification::fake();
     $admin = User::factory()->create(['permission_admin' => true]);
-    $content = Content::factory()->create(['base_width' => 80, 'base_height' => 60]);
-    $content->base_render_request_id = 'request-id';
+    $content = finishedRenderingContent(['base_width' => 20, 'base_height' => 20]);
+    resolve(BaseContentRenderer::class)->render($content);
+    $previous = $content->fresh();
+    $content->update(['language' => 'de']);
+    $content->finished_render_request_id = 'request-id';
     $content->save();
-    $image = Mockery::mock(RasterImage::class);
-    $image->shouldReceive('png')->once()->andReturn("\x89PNG\r\n\x1a\n".str_repeat('x', 50 * 1024 * 1024));
-    $painter = Mockery::mock(RasterPainter::class);
-    $painter->shouldReceive('canvas')->once()->andReturn($image);
-    $this->app->instance(RasterPainter::class, $painter);
+    $raster = Mockery::mock(FinishedRasterizer::class);
+    $raster->shouldReceive('renderWithPixelIndices')->once()->andReturn([
+        'png' => str_repeat('x', 50 * 1024 * 1024 + 1), 'pixelIndices' => '',
+    ]);
+    $this->app->instance(FinishedRasterizer::class, $raster);
     $job = new RenderBaseContent($content->id, 'request-id');
 
     expect(fn () => $job->handle(resolve(BaseContentRenderer::class), resolve(BaseRenderProblems::class)))
         ->toThrow(BaseRenderSizeExceeded::class);
 
+    $current = $content->fresh();
+    expect($current->finished_render_path)->toBe($previous->finished_render_path)
+        ->and($current->finished_render_hash)->toBe($previous->finished_render_hash)
+        ->and(BaseRenderProblem::query()->where('content_id', $content->id)->sole()->critical)->toBeTrue();
+    Storage::disk('local')->assertExists($previous->finished_render_path);
     Notification::assertSentTo($admin, BaseRenderingFailed::class, fn (BaseRenderingFailed $notification) => $notification->critical && $notification->attempts === 1);
-    expect($content->refresh()->base_render_hash)->toBeNull();
 });
 
-test('a base render of exactly 50 MiB is accepted', function (): void {
+test('finished render size limit is enforced for cached previews', function (int $bytes, bool $exceedsLimit): void {
     Storage::fake('local');
-    $content = Content::factory()->create(['base_width' => 80, 'base_height' => 60]);
-    $image = Mockery::mock(RasterImage::class);
-    $image->shouldReceive('png')->once()->andReturn("\x89PNG\r\n\x1a\n".str_repeat('x', 50 * 1024 * 1024 - 8));
-    $image->shouldReceive('width')->andReturn(1);
-    $image->shouldReceive('height')->andReturn(1);
-    $image->shouldReceive('rgb')->once()->andReturn(0xFFFFFF);
-    $painter = Mockery::mock(RasterPainter::class);
-    $painter->shouldReceive('canvas')->once()->andReturn($image);
-    $painter->shouldReceive('readBinary')->once()->andReturn($image);
-    $this->app->instance(RasterPainter::class, $painter);
+    $content = finishedRenderingContent(['base_width' => 80, 'base_height' => 60]);
+    $renderer = resolve(BaseContentRenderer::class);
+    $original = $renderer->previewSnapshot($content);
+    $png = str_pad($original->png, $bytes, "\0");
+    Cache::expects('get')
+        ->with(Mockery::pattern('/^finished-preview:/'))
+        ->andReturn(['png' => base64_encode($png), 'hash' => $original->hash]);
+    unset($png);
 
-    $rendered = resolve(BaseContentRenderer::class)->render($content);
-
-    expect(Storage::disk('local')->size($rendered->base_render_path))->toBe(50 * 1024 * 1024);
-    Storage::disk('local')->delete($rendered->base_render_path);
-});
+    if ($exceedsLimit) {
+        expect(fn () => $renderer->previewSnapshot($content))->toThrow(BaseRenderSizeExceeded::class);
+    } else {
+        expect(strlen($renderer->previewSnapshot($content)->png))->toBe($bytes);
+    }
+})->with([
+    'exact limit' => [50 * 1024 * 1024, false],
+    'one byte above limit' => [50 * 1024 * 1024 + 1, true],
+]);
 
 test('email preferences suppress non-critical alerts but not critical ones', function (): void {
     Notification::fake();

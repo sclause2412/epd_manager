@@ -45,7 +45,7 @@
     <template x-if="supported">
         <div>
             <div class="grid gap-2">
-                <flux:button variant="outline" icon="finger-print" class="w-full" x-on:click="verify()"
+                <flux:button variant="outline" icon="fingerprint-pattern" class="w-full" x-on:click="verify()"
                     x-bind:disabled="loading">
                     <span x-show="!loading">{{ $label }}</span>
                     <span x-show="loading" x-cloak>{{ $loadingLabel }}</span>

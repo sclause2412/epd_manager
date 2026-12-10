@@ -20,10 +20,6 @@ and also supported in production, although not recommended there. If using
 SQLite, create `database/database.sqlite` before migration and ensure the web
 server can write to the file and its directory.
 
-Passkeys use the Laravel package's auto-incrementing numeric ID; their user
-foreign key remains a ULID. Databases created with the earlier ULID-based
-passkey migration must be recreated before using the updated migration.
-
 The web server must also be able to write to `storage/` and `bootstrap/cache/`.
 Point its document root to `public/`, not the project root.
 
@@ -67,8 +63,8 @@ background workers every minute for the `high`, `normal`, and `low` queues.
 Each worker exits once its queue has no available jobs, or after 60 seconds
 between jobs. A running job is not interrupted by the 60-second worker
 lifetime and may run longer. Remaining or delayed jobs are picked up by a
-subsequent scheduler run, so jobs can wait until the next run. Manual base
-renders and their emails use `normal`; display retries use `high`, while
+subsequent scheduler run, so jobs can wait until the next run. Content
+renders, overview previews and render emails use `normal`; display retries use `high`, while
 repeated failure checks and expired display-variant cleanup use `low`.
 
 `QUEUE_SCHEDULE_WORKERS_HIGH`, `QUEUE_SCHEDULE_WORKERS_NORMAL`, and

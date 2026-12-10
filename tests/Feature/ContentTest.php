@@ -2,24 +2,27 @@
 
 declare(strict_types=1);
 
+use App\Exceptions\DisplayDimensionsIncompatible;
+use App\Jobs\GenerateOverviewPreview;
 use App\Models\Content;
 use App\Models\DisplayApiKey;
+use App\Models\LogicalColor;
 use App\Models\Tag;
 use App\Models\User;
 use App\Policies\ContentPolicy;
+use App\Services\Display\DisplayVariantCache;
 use App\Services\Images\ContentImages;
 use App\Services\Images\ExternalImages;
 use App\Services\Rendering\ContentLayoutRenderer;
 use App\Services\Rendering\PreviewImageStore;
 use App\Services\Rendering\Raster\RasterPainter;
-use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Date;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
-use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Intervention\Image\Colors\Profile;
@@ -30,34 +33,19 @@ use Intervention\Image\Interfaces\ImageManagerInterface;
 use Livewire\Livewire;
 use Symfony\Component\HttpKernel\Exception\HttpException;
 
-test('existing contents receive distinct content identifiers during migration', function (): void {
-    $previousConnection = DB::getDefaultConnection();
-    config(['database.connections.identifier_migration_test' => [
-        'driver' => 'sqlite',
-        'database' => ':memory:',
-        'foreign_key_constraints' => true,
-    ]]);
-    DB::setDefaultConnection('identifier_migration_test');
+/** @return array{LogicalColor, LogicalColor} */
+function assignEditorTestPalette(Content $content): array
+{
+    LogicalColor::factory()->create(['name' => 'white', 'reference_hex' => '#FFFFFF']);
+    $black = LogicalColor::factory()->create(['name' => 'black', 'reference_hex' => '#000000']);
+    $red = LogicalColor::factory()->create(['name' => 'red', 'reference_hex' => '#FF0000']);
+    DB::table('content_logical_color')->insert([
+        ['content_id' => $content->id, 'logical_color_id' => $black->id],
+        ['content_id' => $content->id, 'logical_color_id' => $red->id],
+    ]);
 
-    try {
-        Schema::create('contents', function (Blueprint $table): void {
-            $table->ulid('id')->primary();
-        });
-        DB::table('contents')->insert([
-            ['id' => '01ARZ3NDEKTSV4RRFFQ69G5FAV'],
-            ['id' => '01ARZ3NDEKTSV4RRFFQ69G5FAW'],
-        ]);
-
-        $migration = require database_path('migrations/2026_12_03_214412_add_content_identifiers_to_contents.php');
-        $migration->up();
-
-        expect(DB::table('contents')->orderBy('id')->pluck('content_id')->all())->toBe([1, 2]);
-        expect(DB::table('content_identifiers')->count())->toBe(2);
-    } finally {
-        DB::setDefaultConnection($previousConnection);
-        DB::disconnect('identifier_migration_test');
-    }
-});
+    return [$black, $red];
+}
 
 test('content identifiers stay reserved after content is deleted', function (): void {
     $first = Content::factory()->create();
@@ -95,19 +83,20 @@ test('create-only user can create content but sees no existing content access', 
         ->get('/contents')
         ->assertForbidden();
 
+    $black = LogicalColor::factory()->create(['name' => 'black', 'reference_hex' => '#000000']);
     Livewire::actingAs($user)
         ->test('pages::contents.create')
         ->set('name', 'Entrance display')
         ->set('baseWidth', 800)
         ->set('baseHeight', 480)
+        ->set('selectedColorIds', [$black->id])
         ->call('save')
-        ->assertRedirect();
+        ->assertRedirect(route('dashboard'));
 
     $content = Content::query()->sole();
     expect($content->name)->toBe('Entrance display')
-        ->and($content->allowed_width_min)->toBe(800)
-        ->and($content->allowed_height_max)->toBe(480)
-        ->and($content->aspect_ratio)->toBe('5:3')
+        ->and($content->base_width)->toBe(800)
+        ->and($content->base_height)->toBe(480)
         ->and($content->users()->whereKey($user->id)->exists())->toBeTrue();
 });
 
@@ -122,8 +111,8 @@ test('edit user can edit only assigned content', function (): void {
     Livewire::actingAs($user)
         ->test('pages::contents.settings', ['content' => $assigned])
         ->assertOk()
-        ->assertSee(route('contents.show', $assigned))
-        ->assertSeeHtmlInOrder(['wire:submit="save"', __('Back to content'), 'type="submit"', 'wire:model="name"']);
+        ->assertSee(route('contents.editor', $assigned))
+        ->assertSeeHtmlInOrder(['wire:submit="save"', __('Back to contents'), 'type="submit"', 'wire:model="name"']);
 
     Livewire::actingAs($user)
         ->test('pages::contents.settings', ['content' => $other])
@@ -168,141 +157,74 @@ test('content policy enforces active permissions and content assignments', funct
     expect($policy->delete($plainUser, $content))->toBeFalse();
 });
 
-test('display validation checks a compatible display without changing content settings', function (): void {
-    $user = User::factory()->create(['permission_edit' => true]);
+test('a compatible display request does not change content settings', function (): void {
+    Storage::fake('local');
     $content = Content::factory()->create([
-        'base_width' => 800,
-        'base_height' => 600,
-        'allowed_width_min' => 800,
-        'allowed_width_max' => 2000,
-        'allowed_height_min' => 450,
-        'allowed_height_max' => 1200,
-        'aspect_ratio' => '16:9',
-        'aspect_ratio_tolerance' => 5,
+        'name' => 'Original name', 'base_width' => 8, 'base_height' => 6,
     ]);
-    $content->users()->attach($user);
+    assignEditorTestPalette($content);
 
-    Livewire::actingAs($user)
-        ->test('pages::contents.settings', ['content' => $content])
-        ->assertSee(__('Check display compatibility'))
-        ->assertSee(__('Display validation'))
-        ->set('name', 'Unsaved name')
-        ->set('allowedWidthMin', 900)
-        ->set('displayCheckWidth', 1400)
-        ->set('displayCheckHeight', 1000)
-        ->call('checkDisplayCompatibility')
-        ->assertHasNoErrors()
-        ->assertSet('displayCheckResult.compatible', true)
-        ->assertSet('displayCheckResult.aspectRatio', '7:5')
-        ->assertSet('displayCheckResult.reference', 'base')
-        ->assertSet('name', 'Unsaved name')
-        ->assertSet('allowedWidthMin', 900)
-        ->assertSee('Display OK')
-        ->assertSee(__('Required aspect ratio'))
-        ->assertSee(__('Accept tolerance'))
-        ->assertDontSee('16:9')
-        ->assertSee('4:3')
-        ->assertSee('5.00%');
+    resolve(DisplayVariantCache::class)->generate($content, 8, 6, ['black', 'red'], ['#000000', '#FF0000']);
 
-    expect($content->refresh()->name)->not->toBe('Unsaved name')
-        ->and($content->allowed_width_min)->toBe(800);
+    expect($content->refresh()->name)->toBe('Original name')
+        ->and($content->base_width)->toBe(8)
+        ->and($content->base_height)->toBe(6);
 });
 
 test('display validation compares physical dimensions in the rotated content orientation', function (): void {
-    $user = User::factory()->create(['permission_edit' => true]);
+    Storage::fake('local');
     $content = Content::factory()->create([
-        'base_width' => 480, 'base_height' => 800,
-        'allowed_width_min' => 480, 'allowed_width_max' => 480,
-        'allowed_height_min' => 800, 'allowed_height_max' => 800,
-        'rotation' => 90,
+        'base_width' => 4, 'base_height' => 8, 'rotation' => 90,
     ]);
-    $content->users()->attach($user);
+    assignEditorTestPalette($content);
+    $cache = resolve(DisplayVariantCache::class);
 
-    Livewire::actingAs($user)->test('pages::contents.settings', ['content' => $content])
-        ->assertSet('displayCheckWidth', 800)
-        ->assertSet('displayCheckHeight', 480)
-        ->call('checkDisplayCompatibility')
-        ->assertHasNoErrors()
-        ->assertSet('displayCheckResult.compatible', true)
-        ->set('rotation', 0)
-        ->call('checkDisplayCompatibility')
-        ->assertSet('displayCheckResult.compatible', false);
+    $variant = $cache->generate($content, 8, 4, ['black', 'red'], ['#000000', '#FF0000']);
+
+    expect(substr($cache->body($variant), 0, 5))->toBe(pack('nnC', 8, 4, 2));
+    expect(fn () => $cache->generate($content, 4, 8, ['black', 'red'], ['#000000', '#FF0000']))
+        ->toThrow(DisplayDimensionsIncompatible::class);
 });
 
-test('display validation reports an incompatible display with its aspect ratio deviation', function (): void {
-    $user = User::factory()->create(['permission_edit' => true]);
+test('display validation rejects different dimensions even when the aspect ratio matches', function (): void {
+    Storage::fake('local');
     $content = Content::factory()->create([
-        'allowed_width_min' => 1,
-        'allowed_width_max' => 4000,
-        'allowed_height_min' => 1,
-        'allowed_height_max' => 4000,
-        'aspect_ratio' => '16:9',
-        'aspect_ratio_tolerance' => 5,
+        'base_width' => 8, 'base_height' => 6,
     ]);
-    $content->users()->attach($user);
+    assignEditorTestPalette($content);
 
-    Livewire::actingAs($user)
-        ->test('pages::contents.settings', ['content' => $content])
-        ->set('displayCheckWidth', 800)
-        ->set('displayCheckHeight', 600)
-        ->call('checkDisplayCompatibility')
-        ->assertHasNoErrors()
-        ->assertSet('displayCheckResult.compatible', false)
-        ->assertSee('Display not OK')
-        ->assertSee(__('Accept tolerance'))
-        ->assertSee('5.00%')
-        ->assertSee('4:3')
-        ->assertSee('5:3')
-        ->assertSee('20.00%');
+    expect(fn () => resolve(DisplayVariantCache::class)->generate($content, 16, 12, ['black', 'red'], ['#000000', '#FF0000']))
+        ->toThrow(DisplayDimensionsIncompatible::class);
 });
 
-test('display validation explains when a dimension exceeds its allowed range despite fitting ratio tolerance', function (): void {
-    $user = User::factory()->create(['permission_edit' => true]);
+test('display validation rejects a height that differs by one pixel', function (): void {
+    Storage::fake('local');
     $content = Content::factory()->create([
-        'base_width' => 800,
-        'base_height' => 480,
-        'allowed_width_min' => 800,
-        'allowed_width_max' => 800,
-        'allowed_height_min' => 480,
-        'allowed_height_max' => 480,
-        'aspect_ratio_tolerance' => 1,
+        'base_width' => 8, 'base_height' => 6,
     ]);
-    $content->users()->attach($user);
+    assignEditorTestPalette($content);
 
-    Livewire::actingAs($user)
-        ->test('pages::contents.settings', ['content' => $content])
-        ->set('displayCheckWidth', 800)
-        ->set('displayCheckHeight', 481)
-        ->call('checkDisplayCompatibility')
-        ->assertHasNoErrors()
-        ->assertSet('displayCheckResult.compatible', false)
-        ->assertSee('Display not OK')
-        ->assertSee(__('Allowed display height'))
-        ->assertSee('480 - 480 px')
-        ->assertSee(__('Display height too high; max. :max px allowed.', ['max' => 480]))
-        ->assertSee('0.21%');
+    expect(fn () => resolve(DisplayVariantCache::class)->generate($content, 8, 7, ['black', 'red'], ['#000000', '#FF0000']))
+        ->toThrow(DisplayDimensionsIncompatible::class);
 });
 
-test('content settings update and save the aspect ratio from the base content dimensions', function (): void {
+test('content settings save fixed content dimensions', function (): void {
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create([
         'base_width' => 800,
         'base_height' => 600,
-        'aspect_ratio' => '16:9',
     ]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     Livewire::actingAs($user)
         ->test('pages::contents.settings', ['content' => $content])
-        ->assertSee('4:3')
         ->set('baseWidth', 1000)
         ->set('baseHeight', 500)
-        ->assertSee('2:1')
         ->call('save')
         ->assertRedirect();
 
-    expect($content->refresh()->aspect_ratio)->toBe('2:1')
-        ->and($content->base_width)->toBe(1000)
+    expect($content->refresh()->base_width)->toBe(1000)
         ->and($content->base_height)->toBe(500);
 });
 
@@ -311,11 +233,12 @@ test('content editor previews and saves form-based elements', function (): void 
     $content = Content::factory()->create([
         'layout' => ['theme' => 'paper', 'elements' => []],
     ]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     Livewire::actingAs($user)
         ->test('pages::contents.editor', ['content' => $content])
-        ->assertSeeHtmlInOrder([__('Back to content'), __('Settings'), 'wire:click="save"', __('Layout preview')])
+        ->assertSeeHtmlInOrder([__('Back to contents'), __('Settings'), 'wire:click="save"', __('Layout preview')])
         ->call('addElement')
         ->set('elements.0.settings.text', 'Welcome')
         ->set('elements.0.x', 24)
@@ -332,9 +255,22 @@ test('content editor previews and saves form-based elements', function (): void 
         ->and($content->layout['elements'][0]['x'])->toBe(24);
 });
 
+test('opening the full-size preview targets the current editor modal', function (): void {
+    $user = User::factory()->create(['permission_edit' => true]);
+    $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    assignEditorTestPalette($content);
+    $content->users()->attach($user);
+    $editor = Livewire::actingAs($user)->test('pages::contents.editor', ['content' => $content])
+        ->call('preview')->assertHasNoErrors();
+
+    $editor->call('showFullSizePreview')
+        ->assertDispatched('modal-show', name: 'full-size-preview', scope: $editor->instance()->getId());
+});
+
 test('element dithering and image palette settings have defaults, validate, and persist', function (): void {
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    [, $red] = assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     $editor = Livewire::actingAs($user)->test('pages::contents.editor', ['content' => $content])
@@ -344,7 +280,7 @@ test('element dithering and image palette settings have defaults, validate, and 
         ->assertSet('elements.0.settings.dithering', 'blue-noise')
         ->assertSet('elements.0.settings.palette_mode', 'all')
         ->set('elements.0.settings.palette_mode', 'single')
-        ->call('setImagePaletteColor', 0, 'red')
+        ->set('elements.0.settings.palette_color', $red->id)
         ->set('elements.0.settings.dithering', 'invalid')
         ->call('save')
         ->assertHasErrors('elements.0.settings.dithering')
@@ -353,12 +289,13 @@ test('element dithering and image palette settings have defaults, validate, and 
         ->assertHasNoErrors();
 
     expect($content->refresh()->layout['elements'][0]['settings'])
-        ->toMatchArray(['dithering' => 'stucki', 'palette_mode' => 'single', 'palette_color' => '#FF0000']);
+        ->toMatchArray(['dithering' => 'stucki', 'palette_mode' => 'single', 'palette_color' => $red->id]);
 });
 
 test('content editor previews and saves QR code elements', function (): void {
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     Livewire::actingAs($user)
@@ -382,6 +319,7 @@ test('content editor previews and saves QR code elements', function (): void {
 test('content editor previews and saves barcode elements', function (): void {
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    [, $red] = assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     Livewire::actingAs($user)
@@ -390,9 +328,9 @@ test('content editor previews and saves barcode elements', function (): void {
         ->call('changeElementType', 0, 'barcode')
         ->set('elements.0.settings.value', '400638133393')
         ->set('elements.0.settings.format', 'ean')
-        ->set('elements.0.style.color', '#1267AB')
+        ->set('elements.0.style.color', $red->id)
         ->assertSee(__('Barcode value'))
-        ->assertSee(__('Color (HEX)'))
+        ->assertSee(__('Color'))
         ->assertDontSee(__('Size'))
         ->assertDontSee(__('Horizontal alignment'))
         ->assertDontSee(__('Bold'))
@@ -408,13 +346,14 @@ test('content editor previews and saves barcode elements', function (): void {
     expect($content->refresh()->layout['elements'][0]['type'])->toBe('barcode')
         ->and($content->layout['elements'][0]['settings']['value'])->toBe('400638133393')
         ->and($content->layout['elements'][0]['settings']['format'])->toBe('ean')
-        ->and($content->layout['elements'][0]['style']['color'])->toBe('#1267AB')
+        ->and($content->layout['elements'][0]['style']['color'])->toBe($red->id)
         ->and($content->layout['elements'][0]['settings']['show_text'])->toBeFalse();
 });
 
 test('content editor rejects invalid barcode values and values that do not fit', function (string $value, string $format, int $width, string $field): void {
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     Livewire::actingAs($user)
@@ -443,6 +382,7 @@ test('content editor converts the previous EAN-13 setting to EAN', function (): 
         'height' => 48,
         'settings' => ['value' => '400638133393', 'format' => 'ean13'],
     ]]]]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     Livewire::actingAs($user)
@@ -456,6 +396,7 @@ test('content editor converts the previous EAN-13 setting to EAN', function (): 
 test('content editor rejects QR code content above the UTF-8 byte limit', function (): void {
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     Livewire::actingAs($user)
@@ -473,20 +414,19 @@ test('content editor rejects QR code content above the UTF-8 byte limit', functi
 test('content editor previews and saves QR color and inversion', function (): void {
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    [$black, $red] = assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     Livewire::actingAs($user)
         ->test('pages::contents.editor', ['content' => $content])
         ->call('addElement')
         ->call('changeElementType', 0, 'qr')
-        ->assertSet('elements.0.settings.color', '#000000')
+        ->assertSet('elements.0.settings.color', $black->id)
         ->assertSet('elements.0.settings.inverted', false)
-        ->assertSee(__('Color (HEX)'))
+        ->assertSee(__('Color'))
         ->assertSee(__('Inverted'))
         ->assertSee(__('Colored or inverted QR codes may not be readable by every scanner. Ensure sufficient contrast and test the code.'))
-        ->call('setQrColor', 0, 'red')
-        ->assertSet('elements.0.settings.color', '#FF0000')
-        ->set('elements.0.settings.color', '#1267AB')
+        ->set('elements.0.settings.color', $red->id)
         ->set('elements.0.settings.inverted', true)
         ->set('elements.0.settings.value', 'hello')
         ->call('preview')
@@ -495,17 +435,18 @@ test('content editor previews and saves QR color and inversion', function (): vo
         ->assertHasNoErrors();
 
     expect($content->refresh()->layout['elements'][0]['settings'])
-        ->toMatchArray(['color' => '#1267AB', 'inverted' => true]);
+        ->toMatchArray(['color' => $red->id, 'inverted' => true]);
 
     Livewire::actingAs($user)
         ->test('pages::contents.editor', ['content' => $content])
-        ->assertSet('elements.0.settings.color', '#1267AB')
+        ->assertSet('elements.0.settings.color', $red->id)
         ->assertSet('elements.0.settings.inverted', true);
 });
 
 test('content editor rejects invalid QR appearance settings', function (string $field, mixed $value): void {
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     Livewire::actingAs($user)
@@ -525,6 +466,7 @@ test('content editor rejects invalid QR appearance settings', function (string $
 test('content editor validates structured QR data', function (string $type, array $data, string $field): void {
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     Livewire::actingAs($user)
@@ -552,6 +494,7 @@ test('content editor validates structured QR data', function (string $type, arra
 test('content editor previews and saves a structured QR code', function (): void {
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     Livewire::actingAs($user)
@@ -575,6 +518,7 @@ test('content editor previews and saves a structured QR code', function (): void
 test('QR editor switches forms without losing entered values', function (): void {
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     Livewire::actingAs($user)
@@ -604,13 +548,14 @@ test('legacy QR text remains editable and renderable', function (): void {
     $content = Content::factory()->create(['layout' => ['elements' => [[
         'type' => 'qr', 'width' => 160, 'height' => 160, 'settings' => ['value' => 'Legacy QR text'],
     ]]]]);
+    [$black] = assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     Livewire::actingAs($user)
         ->test('pages::contents.editor', ['content' => $content])
         ->assertSet('elements.0.settings.qr_type', 'text')
         ->assertSet('elements.0.settings.value', 'Legacy QR text')
-        ->assertSet('elements.0.settings.color', '#000000')
+        ->assertSet('elements.0.settings.color', $black->id)
         ->assertSet('elements.0.settings.inverted', false)
         ->call('preview')
         ->assertHasNoErrors();
@@ -619,6 +564,7 @@ test('legacy QR text remains editable and renderable', function (): void {
 test('content editor reports a QR code that does not fit', function (): void {
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     Livewire::actingAs($user)
@@ -632,7 +578,7 @@ test('content editor reports a QR code that does not fit', function (): void {
         ->assertSee('The QR code does not fit within its element. Increase its width and height.');
 });
 
-test('editor switches between borderless and bordered previews without changing final preview', function (): void {
+test('editor switches between borderless and bordered previews', function (): void {
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create([
         'base_width' => 60, 'base_height' => 40,
@@ -641,12 +587,13 @@ test('editor switches between borderless and bordered previews without changing 
             'settings' => ['text' => ''],
         ]]],
     ]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
     $images = resolve(PreviewImageStore::class);
     $decoder = resolve(ImageManagerInterface::class);
     $editor = Livewire::actingAs($user)
         ->test('pages::contents.editor', ['content' => $content])
-        ->assertSeeHtmlInOrder(['wire:click="preview"', 'wire:click="preview(true)"', 'wire:click="openFinalView"'])
+        ->assertSeeHtmlInOrder(['wire:click="preview"', 'wire:click="preview(true)"'])
         ->call('preview', true)
         ->assertHasNoErrors();
 
@@ -656,10 +603,6 @@ test('editor switches between borderless and bordered previews without changing 
     $editor->call('preview')->assertHasNoErrors();
     $plain = $decoder->decodeBinary($images->get($content->id, $user->id, $editor->get('renderedPreviewToken')));
     expect($plain->colorAt(5, 5)->toHex())->toBe('ffffff');
-
-    $editor->call('preview', true)->call('openFinalView')->assertHasNoErrors();
-    $final = $decoder->decodeBinary($images->get($content->id, $user->id, $editor->get('renderedPreviewToken')));
-    expect($final->colorAt(5, 5)->toHex())->toBe('ffffff');
 });
 
 test('editor shape guides appear only in the bordered preview', function (): void {
@@ -668,9 +611,15 @@ test('editor shape guides appear only in the bordered preview', function (): voi
         'base_width' => 101, 'base_height' => 101,
         'layout' => ['elements' => [[
             'type' => 'shape', 'x' => 10, 'y' => 10, 'width' => 81, 'height' => 81,
-            'settings' => ['shape' => 'star', 'inner_radius_ratio' => 0.5, 'stroke_color' => '#FFFFFF', 'fill_color' => '#FFFFFF'],
+            'settings' => ['shape' => 'star', 'inner_radius_ratio' => 0.5],
         ]]],
     ]);
+    assignEditorTestPalette($content);
+    $whiteId = LogicalColor::query()->where('name', 'white')->value('id');
+    $layout = $content->layout;
+    $layout['elements'][0]['settings']['stroke_color'] = $whiteId;
+    $layout['elements'][0]['settings']['fill_color'] = $whiteId;
+    $content->update(['layout' => $layout]);
     $content->users()->attach($user);
     $images = resolve(PreviewImageStore::class);
     $decoder = resolve(ImageManagerInterface::class);
@@ -683,15 +632,16 @@ test('editor shape guides appear only in the bordered preview', function (): voi
     expect($bordered->colorAt(50, 10)->toHex())->toBe('ff0000')
         ->and($bordered->colorAt(50, 29)->toHex())->toBe('00ff00');
 
-    $editor->call('openFinalView')->assertHasNoErrors();
-    $final = $decoder->decodeBinary($images->get($content->id, $user->id, $editor->get('renderedPreviewToken')));
-    expect($final->colorAt(50, 10)->toHex())->toBe('ffffff')
-        ->and($final->colorAt(50, 29)->toHex())->toBe('ffffff');
+    $editor->call('preview')->assertHasNoErrors();
+    $plain = $decoder->decodeBinary($images->get($content->id, $user->id, $editor->get('renderedPreviewToken')));
+    expect($plain->colorAt(50, 10)->toHex())->toBe('ffffff')
+        ->and($plain->colorAt(50, 29)->toHex())->toBe('ffffff');
 });
 
 test('content editor previews and saves a styled Lucide icon', function (): void {
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    [, $red] = assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     Livewire::actingAs($user)
@@ -699,7 +649,7 @@ test('content editor previews and saves a styled Lucide icon', function (): void
         ->call('addElement')
         ->call('changeElementType', 0, 'icon')
         ->assertSeeHtmlInOrder([
-            __('Size'), __('Color (HEX)'), __('Horizontal alignment'), __('Vertical alignment'),
+            __('Size'), __('Color'), __('Horizontal alignment'), __('Vertical alignment'),
             __('Lucide icon name'), __('Browse Lucide icons'),
         ])
         ->assertSee('https://lucide.dev/icons/', false)
@@ -707,7 +657,7 @@ test('content editor previews and saves a styled Lucide icon', function (): void
         ->assertDontSee(__('Bold'))
         ->set('elements.0.settings.icon', 'sun')
         ->set('elements.0.style.font_size', 36)
-        ->set('elements.0.style.color', '#FF0000')
+        ->set('elements.0.style.color', $red->id)
         ->set('elements.0.style.align', 'center')
         ->set('elements.0.style.vertical_align', 'middle')
         ->call('preview')
@@ -718,13 +668,14 @@ test('content editor previews and saves a styled Lucide icon', function (): void
     $element = $content->refresh()->layout['elements'][0];
     expect($element['settings']['icon'])->toBe('sun');
     expect($element['style'])->toMatchArray([
-        'font_size' => 36, 'color' => '#FF0000', 'align' => 'center', 'vertical_align' => 'middle',
+        'font_size' => 36, 'color' => $red->id, 'align' => 'center', 'vertical_align' => 'middle',
     ]);
 });
 
 test('content editor configures previews and saves shape options', function (): void {
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    [$black, $red] = assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     Livewire::actingAs($user)
@@ -732,7 +683,6 @@ test('content editor configures previews and saves shape options', function (): 
         ->call('addElement')
         ->call('changeElementType', 0, 'shape')
         ->assertDontSee(__('Shape (not ready)'))
-        ->assertDontSee(__('Fill color 2'))
         ->set('elements.0.settings.shape', 'star')
         ->set('elements.0.settings.fill_type', 'gradient')
         ->assertSeeHtmlInOrder([
@@ -750,8 +700,8 @@ test('content editor configures previews and saves shape options', function (): 
         ->assertDontSee(__('Gradient angle (degrees)'))
         ->set('elements.0.settings.corners', 7)
         ->set('elements.0.settings.inner_radius_ratio', 0.3)
-        ->set('elements.0.settings.fill_color_2', '#123456')
-        ->call('setShapeColor', 0, 'stroke_color', 'red')
+        ->set('elements.0.settings.fill_color_2', $black->id)
+        ->set('elements.0.settings.stroke_color', $red->id)
         ->call('preview')
         ->assertHasNoErrors()
         ->call('save')
@@ -759,13 +709,14 @@ test('content editor configures previews and saves shape options', function (): 
 
     expect($content->refresh()->layout['elements'][0]['settings'])->toMatchArray([
         'shape' => 'star', 'fill_type' => 'gradient', 'gradient_type' => 'radial',
-        'corners' => 7, 'inner_radius_ratio' => 0.3, 'fill_color_2' => '#123456', 'stroke_color' => '#FF0000',
+        'corners' => 7, 'inner_radius_ratio' => 0.3, 'fill_color_2' => $black->id, 'stroke_color' => $red->id,
     ]);
 });
 
 test('content editor rejects invalid shape options', function (string $field, mixed $value): void {
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     Livewire::actingAs($user)
@@ -783,9 +734,10 @@ test('content editor rejects invalid shape options', function (string $field, mi
     ['corners', 2], ['inner_radius_ratio', 1], ['fill_color_2', 'invalid'], ['gradient_type', 'other'], ['stroke_width', -1],
 ]);
 
-test('zero stroke width hides its color and can be previewed and saved', function (): void {
+test('zero stroke width keeps its color among other stored colors and can be previewed and saved', function (): void {
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     Livewire::actingAs($user)
@@ -794,15 +746,16 @@ test('zero stroke width hides its color and can be previewed and saved', functio
         ->call('changeElementType', 0, 'shape')
         ->set('elements.0.settings.shape', 'star')
         ->assertSee(__('Stroke color'))
-        ->set('elements.0.settings.stroke_color', '')
         ->set('elements.0.settings.stroke_width', '0')
-        ->assertDontSee(__('Stroke color'))
+        ->assertSet('elements.0.settings.stroke_width', '0')
+        ->assertSeeInOrder([__('Other stored colors'), __('Stroke color')])
         ->call('preview', true)
         ->assertHasNoErrors()
         ->call('save')
         ->assertHasNoErrors()
         ->set('elements.0.settings.stroke_width', 1)
         ->assertSee(__('Stroke color'))
+        ->set('elements.0.settings.stroke_color', '')
         ->call('save')
         ->assertHasErrors(['elements.0.settings.stroke_color']);
 
@@ -811,7 +764,7 @@ test('zero stroke width hides its color and can be previewed and saved', functio
     Livewire::actingAs($user)
         ->test('pages::contents.editor', ['content' => $content])
         ->assertSet('elements.0.settings.stroke_width', '0')
-        ->assertDontSee(__('Stroke color'))
+        ->assertSeeInOrder([__('Other stored colors'), __('Stroke color')])
         ->call('preview', true)
         ->assertHasNoErrors();
 });
@@ -821,6 +774,7 @@ test('the obsolete shape corner radius is removed when loading and saving a layo
     $content = Content::factory()->create(['layout' => ['elements' => [[
         'type' => 'shape', 'settings' => ['shape' => 'rectangle', 'corner_radius' => 12],
     ]]]]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     Livewire::actingAs($user)
@@ -835,6 +789,7 @@ test('the obsolete shape corner radius is removed when loading and saving a layo
 test('inactive shape settings do not prevent previewing or saving', function (): void {
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    [$black] = assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     Livewire::actingAs($user)
@@ -842,7 +797,7 @@ test('inactive shape settings do not prevent previewing or saving', function ():
         ->call('addElement')
         ->call('changeElementType', 0, 'shape')
         ->set('elements.0.settings.fill_type', 'gradient')
-        ->set('elements.0.settings.fill_color_2', '')
+        ->set('elements.0.settings.fill_color_2', $black->id)
         ->set('elements.0.settings.fill_type', 'none')
         ->call('preview')
         ->assertHasNoErrors()
@@ -855,6 +810,7 @@ test('inactive shape settings do not prevent previewing or saving', function ():
 test('content editor rejects invalid Lucide icon names', function (string $name): void {
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     Livewire::actingAs($user)
@@ -875,6 +831,7 @@ test('legacy home icon elements are normalized to the current Lucide name', func
     $content = Content::factory()->create(['layout' => ['elements' => [[
         'type' => 'icon', 'settings' => ['icon' => 'home'],
     ]]]]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     Livewire::actingAs($user)
@@ -891,6 +848,7 @@ test('legacy home icon elements are normalized to the current Lucide name', func
 test('content editor previews and saves the text formatting options', function (): void {
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    [, $red] = assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     Livewire::actingAs($user)
@@ -911,7 +869,7 @@ test('content editor previews and saves the text formatting options', function (
             __('Italic'),
             __('Underlined'),
             __('Size'),
-            __('Color (HEX)'),
+            __('Color'),
             __('Horizontal alignment'),
             __('Vertical alignment'),
             __('Character spacing (px)'),
@@ -921,9 +879,7 @@ test('content editor previews and saves the text formatting options', function (
             __('Text'),
         ])
         ->set('elements.0.settings.text', "First line\nSecond line")
-        ->call('setLogicalColor', 0, 'red')
-        ->assertSet('elements.0.style.color', '#FF0000')
-        ->set('elements.0.style.color', '#A1b2C3')
+        ->set('elements.0.style.color', $red->id)
         ->set('elements.0.style.font_family', 'tinos')
         ->set('elements.0.style.underline', true)
         ->set('elements.0.style.align', 'center')
@@ -939,12 +895,8 @@ test('content editor previews and saves the text formatting options', function (
         ->assertSee(__('Line spacing (px)'))
         ->assertSee(__('Character spacing (px)'))
         ->assertSee(__('Maximum lines'))
-        ->assertSee('aria-label="Choose logical color"', false)
-        ->assertDontSee(__('Logical color helper'))
-        ->assertSee(__('Color (HEX)'))
-        ->assertSee('data-flux-input-group', false)
-        ->assertSee('wire:click="setLogicalColor(0, \'red\')"', false)
-        ->assertSee(__('Red'))
+        ->assertSee(__('Color'))
+        ->assertSee('#FF0000')
         ->assertDontSee('image-rendering: pixelated', false)
         ->assertSee('preview-image/', false)
         ->set('elements.0.style.wrap', false)
@@ -957,7 +909,7 @@ test('content editor previews and saves the text formatting options', function (
         ->assertNoRedirect();
 
     expect($content->refresh()->layout['elements'][0]['style'])->toMatchArray([
-        'color' => '#A1b2C3',
+        'color' => $red->id,
         'font_family' => 'tinos',
         'underline' => true,
         'align' => 'center',
@@ -972,6 +924,7 @@ test('content editor previews and saves the text formatting options', function (
 test('image editor shows alignment only for applicable display modes', function (string $mode, bool $showsAlignment): void {
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     $editor = Livewire::actingAs($user)
@@ -1015,6 +968,7 @@ test('legacy image display modes remain editable', function (string $oldMode, st
     $content = Content::factory()->create(['layout' => ['elements' => [[
         'type' => 'image', 'settings' => ['mode' => $oldMode],
     ]]]]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     Livewire::actingAs($user)
@@ -1033,6 +987,7 @@ test('image uploads are normalized stored with their content and rendered after 
     Storage::fake('local');
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create(['base_width' => 80, 'base_height' => 60, 'layout' => ['elements' => []]]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     $editor = Livewire::actingAs($user)
@@ -1061,6 +1016,7 @@ test('invalid image uploads are rejected without replacing the existing image', 
     Storage::fake('local');
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     $editor = Livewire::actingAs($user)
@@ -1081,6 +1037,7 @@ test('an oversized upload reports an error and finishes the upload interaction',
     config(['images.max_bytes' => 1024]);
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     Livewire::actingAs($user)->test('pages::contents.editor', ['content' => $content])
@@ -1096,6 +1053,7 @@ test('a selected image is uploaded to the draft and remains attached when reorde
     Storage::fake('local');
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     $editor = Livewire::actingAs($user)
@@ -1122,6 +1080,7 @@ test('uploaded images can be inspected and removed from the draft without deleti
     $user = User::factory()->create(['permission_edit' => true]);
     $other = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
     $editor = Livewire::actingAs($user)
         ->test('pages::contents.editor', ['content' => $content])
@@ -1166,10 +1125,11 @@ test('requesting a missing uploaded image reports the error and returns not foun
     Log::shouldHaveReceived('error')->once();
 });
 
-test('image change notices remain attached to their elements across final view and reordering', function (): void {
+test('image change notices remain attached to their elements across reordering', function (): void {
     Storage::fake('local');
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     Livewire::actingAs($user)->test('pages::contents.editor', ['content' => $content])
@@ -1178,12 +1138,6 @@ test('image change notices remain attached to their elements across final view a
         ->set('imageUploads.0', UploadedFile::fake()->image('photo.png'))
         ->call('addElement')
         ->call('moveElementDown', 0)
-        ->call('openFinalView')
-        ->assertRedirect(route('contents.preview', $content));
-
-    Livewire::actingAs($user)->test('pages::contents.preview', ['content' => $content])
-        ->call('backToEditor');
-    Livewire::actingAs($user)->test('pages::contents.editor', ['content' => $content])
         ->assertSet('imageChangeNotices.1', 'uploaded')
         ->assertSee(__('Save the layout to apply the uploaded image.'))
         ->call('deleteImage', 1)
@@ -1192,7 +1146,7 @@ test('image change notices remain attached to their elements across final view a
         ->assertSee(__('Save the layout to apply removal.'));
 });
 
-test('missing images appear only in the editor preview and survive a final view round trip', function (string $source, string $url, string $warning): void {
+test('missing images appear in the editor preview', function (string $source, string $url, string $warning): void {
     Http::preventStrayRequests();
     Http::fake(['http://8.8.8.8/unavailable' => Http::response('', 503)]);
     $user = User::factory()->create(['permission_edit' => true]);
@@ -1203,6 +1157,7 @@ test('missing images appear only in the editor preview and survive a final view 
             'settings' => ['source_type' => $source, 'url' => $url],
         ]]],
     ]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
     $store = resolve(PreviewImageStore::class);
     $decoder = resolve(ImageManagerInterface::class);
@@ -1211,17 +1166,6 @@ test('missing images appear only in the editor preview and survive a final view 
     $editorToken = $editor->get('renderedPreviewToken');
     $preview = $decoder->decodeBinary($store->get($content->id, $user->id, $editorToken));
     expect($preview->colorAt(6, 8)->toHex())->not->toBe('ffffff');
-
-    $editor->call('openFinalView')->assertRedirect(route('contents.preview', $content));
-    $final = Livewire::actingAs($user)->test('pages::contents.preview', ['content' => $content])
-        ->assertOk()->assertDontSee($warning)->assertNotSet('editorPreviewWarnings', []);
-    $output = $decoder->decodeBinary($store->get($content->id, $user->id, $final->get('imageToken')));
-    expect($output->colorAt(6, 8)->toHex())->toBe('ffffff');
-
-    $final->call('backToEditor');
-    Livewire::actingAs($user)->test('pages::contents.editor', ['content' => $content])
-        ->assertSet('renderedPreviewToken', $editorToken)
-        ->assertSee($warning);
 })->with([
     'no upload' => ['upload', '', 'No image source has been selected.'],
     'no URL' => ['url', '', 'No image source has been selected.'],
@@ -1243,6 +1187,7 @@ test('editor image preview retains the last good external image on refresh failu
             'settings' => ['source_type' => 'url', 'url' => $url],
         ]]],
     ]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
     $editor = Livewire::actingAs($user)->test('pages::contents.editor', ['content' => $content])
         ->call('preview')->assertHasNoErrors();
@@ -1561,6 +1506,7 @@ test('normalization removes embedded color profiles with the optional Imagick dr
 test('switching image sources replaces the upload field and retains the URL', function (): void {
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     Livewire::actingAs($user)->test('pages::contents.editor', ['content' => $content])
@@ -1586,6 +1532,7 @@ test('the editor saves and previews a direct image URL', function (): void {
     Http::fake([$url => Http::response(file_get_contents($file->getRealPath()))]);
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     Livewire::actingAs($user)
@@ -1610,6 +1557,7 @@ test('a failed image URL leaves the preview available and displays guidance', fu
     Http::fake([$url => Http::response('<html>Not an image</html>')]);
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     Livewire::actingAs($user)
@@ -1629,13 +1577,19 @@ test('a failed image URL leaves the preview available and displays guidance', fu
 test('save as new requires a preview without missing images', function (): void {
     $user = User::factory()->create(['permission_edit' => true, 'permission_create' => true]);
     $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
-    Livewire::actingAs($user)
+    $editor = Livewire::actingAs($user)
         ->test('pages::contents.editor', ['content' => $content])
         ->call('addElement')
         ->call('changeElementType', 0, 'image')
-        ->call('preview')
+        ->call('preview');
+
+    $content->update(['layout' => ['elements' => [['type' => 'text', 'settings' => ['text' => 'Concurrent edit']]]]]);
+
+    $editor->call('save')
+        ->assertSet('showConflictDialog', true)
         ->call('saveAsNew')
         ->assertHasErrors(['preview'])
         ->assertSee(__('Resolve missing images before saving as new.'))
@@ -1646,16 +1600,19 @@ test('save as new requires a preview without missing images', function (): void 
 
 test('duplicating content copies uploaded image assets independently', function (): void {
     Storage::fake('local');
+    Bus::fake([GenerateOverviewPreview::class]);
     $admin = User::factory()->create(['permission_admin' => true, 'permission_create' => true]);
     $original = Content::factory()->create(['layout' => ['elements' => []]]);
+    assignEditorTestPalette($original);
     $file = UploadedFile::fake()->image('source.png', 10, 10);
     $path = resolve(ContentImages::class)->store($original->id, file_get_contents($file->getRealPath()));
-    $original->layout = ['elements' => [['type' => 'image', 'settings' => ['asset' => $path]]]];
+    $original->layout = ['elements' => [['type' => 'image', 'x' => 0, 'y' => 0, 'width' => 10, 'height' => 10, 'settings' => ['asset' => $path]]]];
     $original->save();
 
     Livewire::actingAs($admin)
-        ->test('pages::contents.show', ['content' => $original])
+        ->test('pages::contents.settings', ['content' => $original])
         ->call('duplicate')
+        ->assertHasNoErrors()
         ->assertRedirect();
 
     $copy = Content::query()->whereKeyNot($original->id)->sole();
@@ -1663,21 +1620,28 @@ test('duplicating content copies uploaded image assets independently', function 
     expect($copyPath)->not->toBe($path)
         ->and(Storage::disk('local')->get($copyPath))->toBe(Storage::disk('local')->get($path));
     Storage::disk('local')->assertExists($copyPath);
+    Bus::assertDispatched(GenerateOverviewPreview::class);
 });
 
 test('save as new copies images from the current draft', function (): void {
     Storage::fake('local');
     $user = User::factory()->create(['permission_edit' => true, 'permission_create' => true]);
     $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
-    Livewire::actingAs($user)
+    $editor = Livewire::actingAs($user)
         ->test('pages::contents.editor', ['content' => $content])
         ->call('addElement')
         ->call('changeElementType', 0, 'image')
         ->set('imageUploads.0', UploadedFile::fake()->image('photo.png', 10, 10))
         ->call('preview')
-        ->set('newContentName', 'Independent copy')
+        ->set('newContentName', 'Independent copy');
+
+    $content->update(['layout' => ['elements' => [['type' => 'text', 'settings' => ['text' => 'Concurrent edit']]]]]);
+
+    $editor->call('save')
+        ->assertSet('showConflictDialog', true)
         ->call('saveAsNew')
         ->assertHasNoErrors()
         ->assertRedirect();
@@ -1691,6 +1655,7 @@ test('save as new copies images from the current draft', function (): void {
 test('date and time elements expose text styling and save custom formatting', function (): void {
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    [, $red] = assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     Livewire::actingAs($user)
@@ -1699,7 +1664,7 @@ test('date and time elements expose text styling and save custom formatting', fu
         ->call('changeElementType', 0, 'datetime')
         ->assertSeeHtmlInOrder([
             __('Font family'), __('Bold'), __('Italic'), __('Underlined'),
-            __('Size'), __('Color (HEX)'), __('Horizontal alignment'),
+            __('Size'), __('Color'), __('Horizontal alignment'),
             __('Vertical alignment'), __('Date/time value'), __('Format'), __('Prefix'), __('Suffix'),
         ])
         ->assertDontSee(__('Wrap text'))
@@ -1716,7 +1681,7 @@ test('date and time elements expose text styling and save custom formatting', fu
         ->set('elements.0.style.italic', true)
         ->set('elements.0.style.underline', true)
         ->set('elements.0.style.font_size', 18)
-        ->set('elements.0.style.color', '#FF0000')
+        ->set('elements.0.style.color', $red->id)
         ->set('elements.0.style.align', 'right')
         ->set('elements.0.style.vertical_align', 'bottom')
         ->call('preview')
@@ -1731,13 +1696,14 @@ test('date and time elements expose text styling and save custom formatting', fu
         'prefix' => 'Before: ', 'suffix' => ' end',
     ])->and($element['style'])->toMatchArray([
         'font_family' => 'tinos', 'bold' => true, 'italic' => true, 'underline' => true,
-        'font_size' => 18, 'color' => '#FF0000', 'align' => 'right', 'vertical_align' => 'bottom',
+        'font_size' => 18, 'color' => $red->id, 'align' => 'right', 'vertical_align' => 'bottom',
     ]);
 });
 
 test('changing date and time rejects malformed element settings', function (): void {
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     $editor = Livewire::actingAs($user)
@@ -1753,6 +1719,7 @@ test('changing date and time rejects malformed element settings', function (): v
 test('custom date and time format links to PHP documentation', function (): void {
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     Livewire::actingAs($user)
@@ -1771,6 +1738,7 @@ test('custom date and time format links to PHP documentation', function (): void
 test('date and time preset formats show examples and save the selected format', function (string $value, string $format, array $examples): void {
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create(['layout' => ['elements' => []]]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     $editor = Livewire::actingAs($user)
@@ -1803,6 +1771,7 @@ test('month name presets can be selected saved and rendered', function (string $
     $content = Content::factory()->create([
         'language' => $language, 'base_width' => 500, 'base_height' => 80, 'layout' => ['elements' => []],
     ]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     $editor = Livewire::actingAs($user)
@@ -1818,6 +1787,7 @@ test('month name presets can be selected saved and rendered', function (string $
     $elements = $editor->get('elements');
     $elements[0]['type'] = 'text';
     $elements[0]['settings'] = ['text' => $expected];
+    $elements[0]['style']['color'] = '#000000';
     $png = resolve(ContentLayoutRenderer::class)->render($elements, 500, 80);
 
     expect(resolve(PreviewImageStore::class)->get($content->id, $user->id, $editor->get('renderedPreviewToken')))->toBe($png);
@@ -1846,6 +1816,7 @@ test('British month name presets remain usable for existing elements but are not
             'settings' => ['date_time_value' => $category, 'date_time_format' => $format],
         ]]],
     ]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     $editor = Livewire::actingAs($user)
@@ -1856,6 +1827,7 @@ test('British month name presets remain usable for existing elements but are not
     $elements = $editor->get('elements');
     $elements[0]['type'] = 'text';
     $elements[0]['settings'] = ['text' => $expected];
+    $elements[0]['style']['color'] = '#000000';
     $png = resolve(ContentLayoutRenderer::class)->render($elements, 500, 80);
 
     expect(resolve(PreviewImageStore::class)->get($content->id, $user->id, $editor->get('renderedPreviewToken')))->toBe($png);
@@ -1875,6 +1847,7 @@ test('British month name presets remain usable for existing elements but are not
 test('date and time elements reject formats outside the selected category', function (): void {
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create();
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     Livewire::actingAs($user)
@@ -1891,6 +1864,7 @@ test('date and time elements reject formats outside the selected category', func
 test('date and time elements require a custom format', function (): void {
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create();
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     Livewire::actingAs($user)
@@ -1908,6 +1882,7 @@ test('legacy date and time settings remain editable', function (): void {
     $content = Content::factory()->create(['layout' => ['elements' => [[
         'type' => 'datetime', 'settings' => ['format' => 'time', 'prefix' => 'At'],
     ]]]]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     Livewire::actingAs($user)
@@ -1971,8 +1946,10 @@ test('date and time rendering respects content language and PHP format literals'
 ]);
 
 test('individual content offers a language choice only for language-dependent elements', function (string $type, bool $hasLanguage): void {
+    Bus::fake();
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create(['language' => 'individual', 'layout' => ['elements' => []]]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     $editor = Livewire::actingAs($user)
@@ -2012,6 +1989,7 @@ test('fixed content language hides and overrides the saved element choice', func
             'settings' => ['date_time_value' => 'weekday', 'date_time_format' => 'l', 'language' => $language === 'de' ? 'en' : 'de'],
         ]]],
     ]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     $editor = Livewire::actingAs($user)
@@ -2022,6 +2000,7 @@ test('fixed content language hides and overrides the saved element choice', func
     $elements = $editor->get('elements');
     $elements[0]['type'] = 'text';
     $elements[0]['settings'] = ['text' => $expected];
+    $elements[0]['style']['color'] = '#000000';
     $png = resolve(ContentLayoutRenderer::class)->render($elements, 500, 80);
 
     expect(resolve(PreviewImageStore::class)->get($content->id, $user->id, $editor->get('renderedPreviewToken')))->toBe($png);
@@ -2037,6 +2016,7 @@ test('individual content saves and renders different languages per date element'
     $content = Content::factory()->create([
         'language' => 'individual', 'base_width' => 500, 'base_height' => 120, 'layout' => ['elements' => []],
     ]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     $editor = Livewire::actingAs($user)
@@ -2054,28 +2034,19 @@ test('individual content saves and renders different languages per date element'
     $elements = $editor->get('elements');
     $elements[0]['type'] = 'text';
     $elements[0]['settings'] = ['text' => 'Montag'];
+    $elements[0]['style']['color'] = '#000000';
     $elements[1]['type'] = 'text';
     $elements[1]['settings'] = ['text' => 'Monday'];
+    $elements[1]['style']['color'] = '#000000';
     $renderer = resolve(ContentLayoutRenderer::class);
     $images = resolve(PreviewImageStore::class);
 
     expect($images->get($content->id, $user->id, $editor->get('renderedPreviewToken')))
         ->toBe($renderer->render($elements, 500, 120));
 
-    $editor->call('openFinalView')->assertHasNoErrors();
-    $expectedFinal = $renderer->render($elements, 500, 120);
-    expect($images->get($content->id, $user->id, $editor->get('renderedPreviewToken')))->toBe($expectedFinal);
-
-    $draftView = Livewire::actingAs($user)->test('pages::contents.preview', ['content' => $content])->assertOk();
-    expect($images->get($content->id, $user->id, $draftView->get('imageToken')))->toBe($expectedFinal);
-
     $editor->call('save')->assertHasNoErrors();
     expect($content->refresh()->layout['elements'][0]['settings']['language'])->toBe('de')
         ->and($content->layout['elements'][1]['settings']['language'])->toBe('en');
-
-    $finalView = Livewire::actingAs($user)->test('pages::contents.preview', ['content' => $content])->assertOk();
-    expect($images->get($content->id, $user->id, $finalView->get('imageToken')))
-        ->toBe($expectedFinal);
 
     $content->update(['language' => 'de']);
     Livewire::actingAs($user)->test('pages::contents.editor', ['content' => $content])
@@ -2090,6 +2061,7 @@ test('individual content saves and renders different languages per date element'
 test('individual content rejects invalid element languages', function (): void {
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create(['language' => 'individual']);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     Livewire::actingAs($user)
@@ -2119,18 +2091,20 @@ test('renderer rejects invalid individual element languages', function (): void 
 test('editor detects content language changes before saving', function (): void {
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create(['language' => 'individual']);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
     $editor = Livewire::actingAs($user)->test('pages::contents.editor', ['content' => $content])->call('addElement');
     $content->update(['language' => 'de']);
 
     $editor->call('preview')->assertHasNoErrors()
         ->assertSet('contentLanguage', 'de')
-        ->call('save')->assertHasErrors(['conflict']);
+        ->call('save')->assertSet('showConflictDialog', true)
+        ->assertSee(__('The content changed while you were editing.'));
 
     expect($content->refresh()->layout)->toBeNull();
 });
 
-test('editor and final previews render the content language', function (): void {
+test('editor preview renders the content language', function (): void {
     config(['app.timezone' => 'UTC']);
     $this->travelTo(Date::parse('2026-03-02 12:34:56', 'UTC'));
     $user = User::factory()->create(['permission_edit' => true]);
@@ -2141,6 +2115,7 @@ test('editor and final previews render the content language', function (): void 
             'settings' => ['date_time_value' => 'weekday', 'date_time_format' => 'l'],
         ]]],
     ]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     $editor = Livewire::actingAs($user)
@@ -2153,21 +2128,12 @@ test('editor and final previews render the content language', function (): void 
     $elements = $editor->get('elements');
     $elements[0]['type'] = 'text';
     $elements[0]['settings'] = ['text' => 'Montag'];
+    $elements[0]['style']['color'] = '#000000';
     $renderer = resolve(ContentLayoutRenderer::class);
     $images = resolve(PreviewImageStore::class);
     $expectedPreview = $renderer->render($elements, 500, 80);
-    $expectedFinal = $renderer->render($elements, 500, 80);
 
     expect($images->get($content->id, $user->id, $editor->get('renderedPreviewToken')))->toBe($expectedPreview);
-
-    $editor->call('openFinalView')->assertHasNoErrors();
-    expect($images->get($content->id, $user->id, $editor->get('renderedPreviewToken')))->toBe($expectedFinal);
-
-    $finalView = Livewire::actingAs($user)->test('pages::contents.preview', ['content' => $content])->assertOk();
-    expect($images->get($content->id, $user->id, $finalView->get('imageToken')))->toBe($expectedFinal);
-
-    $savedView = Livewire::actingAs($user)->test('pages::contents.preview', ['content' => $content])->assertOk();
-    expect($images->get($content->id, $user->id, $savedView->get('imageToken')))->toBe($expectedFinal);
 });
 
 test('content previews draw the underline below text glyphs when enabled', function (): void {
@@ -2211,6 +2177,7 @@ test('content previews draw the underline below text glyphs when enabled', funct
 test('content editor rejects unsupported text formatting values', function (): void {
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create();
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     Livewire::actingAs($user)
@@ -2239,6 +2206,7 @@ test('content editor maps legacy font families to managed fonts', function (): v
             'style' => ['font_family' => 'serif'],
         ]]],
     ]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     Livewire::actingAs($user)
@@ -2330,80 +2298,10 @@ test('rendered content previews are PNGs and are bound to the requesting user', 
         ->assertNotFound();
 });
 
-test('content editor preserves its draft when returning from the final view', function (): void {
-    $user = User::factory()->create(['permission_edit' => true]);
-    $content = Content::factory()->create([
-        'rotation' => 90,
-        'layout' => ['elements' => [[
-            'name' => 'Saved text',
-            'type' => 'text',
-            'x' => 10,
-            'y' => 20,
-            'width' => 200,
-            'height' => 50,
-            'settings' => ['text' => 'Saved layout text'],
-        ]]],
-    ]);
-    $content->users()->attach($user);
-
-    Livewire::actingAs($user)
-        ->test('pages::contents.editor', ['content' => $content])
-        ->assertSee(__('Final preview'))
-        ->call('addElement')
-        ->set('elements.1.settings.text', 'Draft layout text')
-        ->set('newContentName', 'Draft copy name')
-        ->call('openFinalView')
-        ->assertRedirect(route('contents.preview', $content));
-
-    Livewire::actingAs($user)
-        ->test('pages::contents.preview', ['content' => $content])
-        ->assertOk()
-        ->assertSet('isDraft', true)
-        ->assertSet('newContentName', 'Draft copy name')
-        ->assertSee('<img', false)
-        ->assertSee(__('Unsaved changes'))
-        ->assertSee('width="800"', false)
-        ->assertSee('height="480"', false)
-        ->assertDontSee('border-dashed')
-        ->call('backToEditor')
-        ->assertRedirect(route('contents.editor', $content));
-
-    Livewire::actingAs($user)
-        ->test('pages::contents.editor', ['content' => $content])
-        ->assertSet('elements.1.settings.text', 'Draft layout text')
-        ->assertSet('newContentName', 'Draft copy name')
-        ->call('save')
-        ->assertHasNoErrors()
-        ->assertNoRedirect()
-        ->call('hasUnsavedChanges')
-        ->assertReturned(true);
-
-    expect($content->refresh()->layout['elements'][1]['settings']['text'])->toBe('Draft layout text');
-
-    $this->actingAs($user)
-        ->get(route('contents.preview', $content))
-        ->assertOk()
-        ->assertSee(__('Saved layout'))
-        ->assertSee('<img', false)
-        ->assertDontSee(__('Unsaved changes'));
-
-    $viewer = User::factory()->create(['permission_setup' => true]);
-    $content->users()->attach($viewer);
-
-    $this->actingAs($viewer)
-        ->get(route('contents.preview', $content))
-        ->assertOk()
-        ->assertSee(__('Back to content'))
-        ->assertDontSee(__('Back to editor'));
-
-    $this->actingAs(User::factory()->create(['permission_edit' => true]))
-        ->get(route('contents.preview', $content))
-        ->assertForbidden();
-});
-
 test('content editor asks whether to discard changes or stay before internal navigation', function (): void {
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create();
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     Livewire::actingAs($user)
@@ -2465,6 +2363,7 @@ test('content editor rejects external navigation targets', function (): void {
 test('content editor saves without a current preview', function (bool $previewFirst): void {
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create();
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     $editor = Livewire::actingAs($user)
@@ -2498,6 +2397,7 @@ test('content editor saves without a current preview', function (bool $previewFi
 test('content editor still validates layout when saving without a preview', function (): void {
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create();
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     Livewire::actingAs($user)
@@ -2513,6 +2413,7 @@ test('content editor still validates layout when saving without a preview', func
 test('content editor still detects conflicts when saving without a preview', function (): void {
     $user = User::factory()->create(['permission_edit' => true]);
     $content = Content::factory()->create();
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     $editor = Livewire::actingAs($user)
@@ -2523,7 +2424,7 @@ test('content editor still detects conflicts when saving without a preview', fun
     $content->update(['name' => 'Changed by another user']);
 
     $editor->call('save')
-        ->assertHasErrors('conflict')
+        ->assertSet('showConflictDialog', true)
         ->assertSet('elements.0.settings.text', 'Unsaved text');
 
     expect($content->refresh()->layout)->toBeNull();
@@ -2545,6 +2446,7 @@ test('content editor changes element order and deletes elements', function (): v
             ['name' => 'Second', 'type' => 'text', 'settings' => ['text' => 'B']],
         ]],
     ]);
+    assignEditorTestPalette($content);
     $content->users()->attach($user);
 
     Livewire::actingAs($user)
@@ -2574,11 +2476,6 @@ test('content casts database values and tags normalize names on save', function 
         'active' => 1,
         'base_width' => '800',
         'base_height' => '480',
-        'allowed_width_min' => '640',
-        'allowed_width_max' => '1280',
-        'allowed_height_min' => '400',
-        'allowed_height_max' => '800',
-        'aspect_ratio_tolerance' => '2.50',
         'rotation' => '90',
         'schedule_interval' => '30',
         'data_source' => ['weather' => ['location' => 'Vienna']],
@@ -2594,11 +2491,6 @@ test('content casts database values and tags normalize names on save', function 
     expect($content->active)->toBeTrue()
         ->and($content->base_width)->toBe(800)
         ->and($content->base_height)->toBe(480)
-        ->and($content->allowed_width_min)->toBe(640)
-        ->and($content->allowed_width_max)->toBe(1280)
-        ->and($content->allowed_height_min)->toBe(400)
-        ->and($content->allowed_height_max)->toBe(800)
-        ->and($content->aspect_ratio_tolerance)->toBe('2.50')
         ->and($content->rotation)->toBe(90)
         ->and($content->schedule_interval)->toBe(30)
         ->and($content->data_source)->toBe(['weather' => ['location' => 'Vienna']])
@@ -2624,6 +2516,7 @@ test('display API keys and contents relate in both directions', function (): voi
 });
 
 test('admin can duplicate content as an independent new content', function (): void {
+    Bus::fake([GenerateOverviewPreview::class]);
     $admin = User::factory()->create([
         'permission_admin' => true,
         'permission_create' => true,
@@ -2635,9 +2528,10 @@ test('admin can duplicate content as an independent new content', function (): v
         'layout' => ['elements' => [['x' => 10, 'y' => 20, 'width' => 100, 'height' => 50]]],
         'data_source' => ['weather' => ['location' => 'Vienna']],
     ]);
+    assignEditorTestPalette($original);
 
     Livewire::actingAs($admin)
-        ->test('pages::contents.show', ['content' => $original])
+        ->test('pages::contents.settings', ['content' => $original])
         ->set('targetWidth', 400)
         ->set('targetHeight', 300)
         ->set('scaling', 'proportional')
@@ -2648,11 +2542,11 @@ test('admin can duplicate content as an independent new content', function (): v
     expect($duplicate->id)->not->toBe($original->id)
         ->and($duplicate->base_width)->toBe(400)
         ->and($duplicate->base_height)->toBe(300)
-        ->and($duplicate->aspect_ratio)->toBe('4:3')
         ->and($duplicate->layout)->toBe([
             'elements' => [['x' => 5, 'y' => 10, 'width' => 50, 'height' => 25]],
         ])
         ->and($duplicate->users()->whereKey($admin->id)->exists())->toBeTrue();
+    Bus::assertDispatched(GenerateOverviewPreview::class);
 });
 
 test('admin navigation exposes contents and setup links', function (): void {

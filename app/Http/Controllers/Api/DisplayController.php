@@ -4,18 +4,17 @@ declare(strict_types=1);
 
 namespace App\Http\Controllers\Api;
 
-use App\Exceptions\BaseRenderSizeExceeded;
 use App\Exceptions\DisplayDimensionsIncompatible;
 use App\Exceptions\DisplayRenderSizeExceeded;
+use App\Exceptions\FinishedRenderUnavailable;
 use App\Http\Controllers\Controller;
 use App\Jobs\RenderDisplayVariant;
 use App\Models\Content;
 // use App\Models\DisplayApiKey;
 use App\Models\DisplayVariant;
+use App\Models\LogicalColor;
 use App\Services\Display\DisplayVariantCache;
 use App\Services\Rendering\BaseRenderProblems;
-use App\Support\ContentDimensionValidator;
-use App\Support\LogicalColors;
 use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Database\Eloquent\Builder;
 // use Illuminate\Contracts\Database\Query\Builder;
@@ -72,19 +71,11 @@ final class DisplayController extends Controller
         }
         $width = (int) $widthValue;
         $height = (int) $heightValue;
-        if (! ContentDimensionValidator::isCompatible(
-            $content->base_width, $content->base_height,
-            $content->allowed_width_min, $content->allowed_width_max,
-            $content->allowed_height_min, $content->allowed_height_max,
-            $content->aspect_ratio, (float) $content->aspect_ratio_tolerance,
-            $width, $height, $content->rotation,
-        )) {
-            return $this->jsonError('Bad Request', 400);
-        }
+        $knownColors = LogicalColor::query()->get()->keyBy(fn (LogicalColor $color): string => strtolower(trim($color->name)));
         $colors = [];
         foreach ($names as $name) {
-            $colors[] = LogicalColors::REFERENCE_HEX[$name] ?? null;
-            if (! isset(LogicalColors::REFERENCE_HEX[$name])) {
+            $colors[] = $knownColors->get($name)?->reference_hex;
+            if (! $knownColors->has($name)) {
                 $logKey = hash('sha256', $content->id.':'.$name);
                 if (Cache::add('unknown-display-color:'.$logKey, true, 3600)) {
                     Log::warning('Unknown display color.', ['content_id' => $content->id, 'color' => $name]);
@@ -104,11 +95,11 @@ final class DisplayController extends Controller
             report($exception);
 
             return $this->jsonError('Bad Request', 400);
+        } catch (FinishedRenderUnavailable) {
+            return $this->jsonError('Not Found', 404);
         } catch (Throwable $exception) {
             report($exception);
-            if ($exception instanceof BaseRenderSizeExceeded) {
-                $problems->record($content->id, true, 1);
-            } elseif ($exception instanceof DisplayRenderSizeExceeded) {
+            if ($exception instanceof DisplayRenderSizeExceeded) {
                 $problems->recordVariant($content->id, $requestKey, true, 1);
             }
             dispatch(new RenderDisplayVariant($content->id, $width, $height, $names, $colors, $version));

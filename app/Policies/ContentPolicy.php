@@ -44,9 +44,24 @@ final class ContentPolicy
         return $user->is_active && ($user->permission_admin || $user->permission_create);
     }
 
+    public function editAccessible(User $user): bool
+    {
+        return $user->is_active && ($user->permission_admin || $user->permission_edit);
+    }
+
+    public function settingsAccessible(User $user): bool
+    {
+        return $user->is_active && ($user->permission_admin || $user->permission_edit || $user->permission_delete);
+    }
+
+    public function settings(User $user, Content $content): bool
+    {
+        return $this->settingsAccessible($user) && $this->view($user, $content);
+    }
+
     public function update(User $user, Content $content): bool
     {
-        return $this->view($user, $content) && ($user->permission_admin || $user->permission_edit);
+        return $this->editAccessible($user) && $this->view($user, $content);
     }
 
     public function delete(User $user, Content $content): bool

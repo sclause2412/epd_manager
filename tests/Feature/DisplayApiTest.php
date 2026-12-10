@@ -2,16 +2,20 @@
 
 declare(strict_types=1);
 
+use App\Exceptions\BaseRenderSizeExceeded;
 use App\Http\Controllers\Api\DisplayController;
 use App\Jobs\RenderDisplayVariant;
 use App\Models\BaseRenderProblem;
 use App\Models\Content;
 use App\Models\DisplayApiKey;
 use App\Models\DisplayVariant;
-use App\Services\Rendering\Raster\RasterImage;
+use App\Models\LogicalColor;
+use App\Services\Epd2\DisplayRasterEncoder;
+use App\Services\Rendering\BaseContentRenderer;
 use App\Services\Rendering\Raster\RasterPainter;
 use Illuminate\Foundation\Http\Middleware\PreventRequestForgery;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Facades\Storage;
@@ -28,13 +32,36 @@ function createDisplayApiKey(string $key): DisplayApiKey
 
 function displayApiContent(): Content
 {
-    return Content::factory()->create([
+    LogicalColor::query()->firstOrCreate(['name' => 'white'], ['reference_hex' => '#FFFFFF']);
+    $black = LogicalColor::query()->firstOrCreate(['name' => 'black'], ['reference_hex' => '#000000']);
+    $content = Content::factory()->create([
         'base_width' => 10, 'base_height' => 10,
-        'allowed_width_min' => 10, 'allowed_width_max' => 10,
-        'allowed_height_min' => 10, 'allowed_height_max' => 10,
         'layout' => ['elements' => []],
     ]);
+    DB::table('content_logical_color')->insert(['content_id' => $content->id, 'logical_color_id' => $black->id]);
+
+    return $content;
 }
+
+test('display output includes unfinished element placeholders', function (): void {
+    Storage::fake('local');
+    $content = displayApiContent();
+    $content->update([
+        'base_width' => 160, 'base_height' => 60,
+        'layout' => ['elements' => [['type' => 'calendar', 'width' => 160, 'height' => 60]]],
+    ]);
+    $snapshot = resolve(BaseContentRenderer::class)->previewSnapshot($content);
+    $expected = resolve(DisplayRasterEncoder::class)->encodeIndexed($snapshot->png, $snapshot->palette, ['black'], 0, 1);
+    $metadata = $this->postJson('/api/display/current', [
+        'API_KEY' => '00000000000000000000000000000000',
+        'CONTENT_ID' => $content->content_id, 'WIDTH' => 160, 'HEIGHT' => 60, 'COLORS' => 'black',
+    ])->assertOk()->json();
+    $response = $this->post('/api/display/image', [
+        'API_KEY' => '00000000000000000000000000000000', 'RESPONSE_ID' => $metadata['response_id'],
+    ])->assertOk();
+
+    expect($response->getContent())->toBe($expected);
+});
 
 test('display POST requests do not require a CSRF token but web routes remain protected', function (): void {
     $csrf = Mockery::mock(PreventRequestForgery::class, [$this->app, $this->app['encrypter']])
@@ -276,7 +303,7 @@ test('display metadata returns bad request if dimensions become incompatible dur
     $content = displayApiContent();
     Content::retrieved(function (Content $retrieved) use ($content): void {
         if ($retrieved->id === $content->id) {
-            Content::query()->whereKey($content->id)->update(['allowed_width_max' => 9]);
+            Content::query()->whereKey($content->id)->update(['base_width' => 9]);
         }
     });
 
@@ -295,10 +322,13 @@ test('display metadata records and queues a base image size failure', function (
     Storage::fake('local');
     Queue::fake([RenderDisplayVariant::class]);
     $content = displayApiContent();
-    $image = Mockery::mock(RasterImage::class);
-    $image->shouldReceive('png')->once()->andReturn("\x89PNG\r\n\x1a\n".str_repeat('x', 50 * 1024 * 1024 - 7));
+    $blackId = LogicalColor::query()->where('name', 'black')->value('id');
+    $content->update(['layout' => ['elements' => [[
+        'type' => 'shape', 'width' => 10, 'height' => 10,
+        'settings' => ['fill_color' => $blackId, 'stroke_width' => 0],
+    ]]]]);
     $painter = Mockery::mock(RasterPainter::class);
-    $painter->shouldReceive('canvas')->once()->andReturn($image);
+    $painter->shouldReceive('canvas')->once()->andThrow(new BaseRenderSizeExceeded('The finished rendering exceeds the 50 MB limit.'));
     $this->app->instance(RasterPainter::class, $painter);
 
     $this->withHeader('X-API-Key', '00000000000000000000000000000000')
@@ -308,7 +338,7 @@ test('display metadata records and queues a base image size failure', function (
             'HEIGHT' => 10,
             'COLORS' => 'black',
         ])
-        ->assertStatus(500);
+        ->assertNotFound();
 
     expect(BaseRenderProblem::query()->where('stage', 'base')->sole()->critical)->toBeTrue();
     Queue::assertPushedOn('high', RenderDisplayVariant::class);
@@ -337,7 +367,7 @@ test('display metadata publishes no variant when rendering fails', function (): 
     Storage::fake('local');
     Queue::fake([RenderDisplayVariant::class]);
     $content = displayApiContent();
-    $content->update(['layout' => ['elements' => [['type' => 'weather']]]]);
+    $content->update(['layout' => ['elements' => [['type' => 'invalid']]]]);
 
     $this->withHeader('X-API-Key', '00000000000000000000000000000000')
         ->postJson('/api/display/current', [
@@ -346,7 +376,7 @@ test('display metadata publishes no variant when rendering fails', function (): 
             'HEIGHT' => 10,
             'COLORS' => 'black',
         ])
-        ->assertStatus(500);
+        ->assertNotFound();
 
     expect(Storage::disk('local')->allFiles('display-variants'))->toBe([]);
     Queue::assertPushedOn('high', RenderDisplayVariant::class);

@@ -36,18 +36,23 @@ final class ElementDither
 
     public function color(int $rgb, int $x, int $y, int $owner, DisplayPalette $palette, string $method): int
     {
+        return $palette->rgb($this->index($rgb, $x, $y, $owner, $palette, $method));
+    }
+
+    public function index(int $rgb, int $x, int $y, int $owner, DisplayPalette $palette, string $method): int
+    {
         throw_unless(in_array($method, self::METHODS, true), InvalidArgumentException::class, 'Invalid dithering method.');
         if ($method === 'none') {
-            return $palette->rgb($palette->nearest($rgb));
+            return $palette->nearest($rgb);
         }
         if ($method === 'ordered') {
-            return $palette->rgb($palette->ordered($rgb, $x, $y));
+            return $palette->ordered($rgb, $x, $y);
         }
         if ($method === 'blue-noise') {
             self::$blueNoise ??= self::blueNoise();
             $rank = self::$blueNoise[($y % self::SIZE) * self::SIZE + ($x % self::SIZE)];
 
-            return $palette->rgb($palette->threshold($rgb, ($rank + 0.5) / (self::SIZE * self::SIZE)));
+            return $palette->threshold($rgb, ($rank + 0.5) / (self::SIZE * self::SIZE));
         }
 
         $position = $y * $this->width + $x;
@@ -59,7 +64,8 @@ final class ElementDither
             max(0.0, min(1.0, self::linear($rgb & 255) + $error[2])),
         ];
         $adjusted = (self::srgb($linear[0]) << 16) | (self::srgb($linear[1]) << 8) | self::srgb($linear[2]);
-        $selected = $palette->rgb($palette->nearest($adjusted));
+        $index = $palette->nearest($adjusted);
+        $selected = $palette->rgb($index);
         $difference = [
             $linear[0] - self::linear(($selected >> 16) & 255),
             $linear[1] - self::linear(($selected >> 8) & 255),
@@ -83,7 +89,7 @@ final class ElementDither
             ];
         }
 
-        return $selected;
+        return $index;
     }
 
     private static function linear(int $channel): float

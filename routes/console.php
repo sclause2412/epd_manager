@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use App\Jobs\PruneDisplayVariants;
 use App\Jobs\RepeatBaseRenderNotifications;
+use App\Jobs\ScheduleFinishedRenders;
 use Illuminate\Foundation\Inspiring;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Log;
@@ -15,6 +16,7 @@ Artisan::command('inspire', function (): void {
 
 Schedule::job(new RepeatBaseRenderNotifications)->everyMinute()->onOneServer();
 Schedule::job(new PruneDisplayVariants)->daily()->onOneServer();
+Schedule::job(new ScheduleFinishedRenders)->everyMinute()->onOneServer();
 
 foreach (['high', 'normal', 'low'] as $priority) {
     $workerCount = config()->integer("queue.scheduled_workers.{$priority}");

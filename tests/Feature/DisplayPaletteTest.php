@@ -38,6 +38,13 @@ test('palette mapping handles a single background color', function (): void {
     expect($palette->ordered(0x123456, 0, 0))->toBe(0);
 });
 
+test('palette membership distinguishes exact colors from nearby colors', function (): void {
+    $palette = new DisplayPalette(['#FFFFFF', '#000000', '#FF0000']);
+
+    expect($palette->contains(0xFF0000))->toBeTrue()
+        ->and($palette->contains(0xFE0000))->toBeFalse();
+});
+
 test('perceptual color distance handles two achromatic colors', function (): void {
     expect(PerceptualColor::deltaE2000([50.0, 0.0, 0.0], [50.0, 0.0, 0.0]))->toBe(0.0);
 });

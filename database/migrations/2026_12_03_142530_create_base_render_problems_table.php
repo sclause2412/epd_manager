@@ -19,6 +19,12 @@ return new class extends Migration
             $table->string('content_name');
             $table->boolean('critical');
             $table->unsignedInteger('attempts');
+            $table->text('message')->nullable();
+            $table->longText('exception')->nullable();
+            $table->string('job_id')->nullable();
+            $table->json('context')->nullable();
+            $table->string('stage', 16)->default('base');
+            $table->string('variant_key', 64)->nullable()->index();
             $table->json('recipients');
             $table->timestamp('last_notified_at')->nullable();
             $table->timestamp('resolved_at')->nullable();

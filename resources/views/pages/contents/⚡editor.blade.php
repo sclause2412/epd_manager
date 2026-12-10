@@ -1,5 +1,6 @@
 <?php
 
+use App\Jobs\GenerateOverviewPreview;
 use App\Models\Content;
 use App\Models\User;
 use App\Services\Elements\BarcodePattern;
@@ -9,15 +10,18 @@ use App\Services\Elements\QrCodePayload;
 use App\Services\Fonts\LucideFont;
 use App\Services\Fonts\ManagedFontCatalog;
 use App\Services\Images\ContentImages;
+use App\Services\Rendering\BaseContentRenderer;
 use App\Services\Rendering\Colors\ElementDither;
 use App\Services\Rendering\ContentLayoutRenderer;
 use App\Services\Rendering\PreviewImageStore;
-use App\Support\LogicalColors;
+use App\Support\ContentPalette;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
+use Livewire\Attributes\Computed;
 use Livewire\Attributes\Locked;
 use Livewire\Attributes\Title;
 use Livewire\Component;
@@ -75,6 +79,10 @@ new #[Title('Content editor')] class extends Component
     #[Locked]
     public array $previewWarnings = [];
 
+    /** @var array<string, array{fingerprint: string, token: string, warnings: list<string>, missing: bool}> */
+    #[Locked]
+    public array $previewResults = [];
+
     #[Locked]
     public ?string $conflictMessage = null;
 
@@ -89,16 +97,18 @@ new #[Title('Content editor')] class extends Component
 
     public bool $showNavigationConfirmation = false;
 
+    public bool $showConflictDialog = false;
+
     public string $contentName = '';
 
     #[Locked]
     public string $contentLanguage = 'en';
 
+    #[Locked]
     public int $baseWidth = 800;
 
+    #[Locked]
     public int $baseHeight = 480;
-
-    public int $contentRotation = 0;
 
     public string $newContentName = '';
 
@@ -120,7 +130,6 @@ new #[Title('Content editor')] class extends Component
         Gate::authorize('update', $content);
 
         $this->loadContent($content);
-        $this->restorePreviewDraft(session()->pull('content-layout-preview-'.$content->id));
     }
 
     /** @return array<string, string> */
@@ -141,59 +150,41 @@ new #[Title('Content editor')] class extends Component
         return ManagedFontCatalog::families();
     }
 
-    /** @return array<string, string> */
-    public function logicalColors(): array
+    /**
+     * @param  array<string, mixed>  $element
+     * @return array<string, string>
+     */
+    public function hiddenColorFields(array $element): array
     {
-        return [
-            'black' => (string) __('Black'),
-            'white' => (string) __('White'),
-            'red' => (string) __('Red'),
-            'yellow' => (string) __('Yellow'),
-        ];
+        $fields = [];
+        $settings = $element['settings'] ?? [];
+        throw_unless(is_array($settings), RuntimeException::class, 'Invalid element settings.');
+        if (in_array($element['type'], ['shape', 'image', 'qr'], true)) {
+            $fields['style.color'] = (string) __('Text color');
+        }
+        if ($element['type'] === 'image' && ($settings['palette_mode'] ?? null) !== 'single') {
+            $fields['settings.palette_color'] = (string) __('Image color');
+        }
+        if ($element['type'] === 'shape') {
+            if (is_numeric($settings['stroke_width'] ?? null) && (float) $settings['stroke_width'] === 0.0) {
+                $fields['settings.stroke_color'] = (string) __('Stroke color');
+            }
+            if (($settings['shape'] ?? null) === 'line' || ($settings['fill_type'] ?? null) === 'none') {
+                $fields['settings.fill_color'] = (string) __('Fill color 1');
+            }
+            if (($settings['shape'] ?? null) === 'line' || ($settings['fill_type'] ?? null) !== 'gradient') {
+                $fields['settings.fill_color_2'] = (string) __('Fill color 2');
+            }
+        }
+
+        return $fields;
     }
 
-    public function setLogicalColor(int $index, string $color): void
+    /** @return array<string, array{name: string, hex: string}> */
+    #[Computed]
+    public function palette(): array
     {
-        $this->authorizeEditor();
-        abort_unless(array_key_exists($index, $this->elements), 404);
-        abort_unless(array_key_exists($color, LogicalColors::REFERENCE_HEX), 422);
-
-        $style = $this->elements[$index]['style'] ?? null;
-        abort_unless(is_array($style), 422, 'Element style must be an array.');
-        $style = $this->normalizeElementData($style);
-        $style['color'] = LogicalColors::REFERENCE_HEX[$color];
-        $this->elements[$index]['style'] = $style;
-    }
-
-    public function setShapeColor(int $index, string $field, string $color): void
-    {
-        $this->authorizeEditor();
-        abort_unless(isset($this->elements[$index]) && $this->elements[$index]['type'] === 'shape', 404);
-        abort_unless(in_array($field, ['stroke_color', 'fill_color', 'fill_color_2'], true), 422);
-        abort_unless(array_key_exists($color, LogicalColors::REFERENCE_HEX), 422);
-        abort_unless(is_array($this->elements[$index]['settings'] ?? null), 422);
-
-        $this->elements[$index]['settings'][$field] = LogicalColors::REFERENCE_HEX[$color];
-    }
-
-    public function setQrColor(int $index, string $color): void
-    {
-        $this->authorizeEditor();
-        abort_unless(isset($this->elements[$index]) && $this->elements[$index]['type'] === 'qr', 404);
-        abort_unless(array_key_exists($color, LogicalColors::REFERENCE_HEX), 422);
-        abort_unless(is_array($this->elements[$index]['settings'] ?? null), 422);
-
-        $this->elements[$index]['settings']['color'] = LogicalColors::REFERENCE_HEX[$color];
-    }
-
-    public function setImagePaletteColor(int $index, string $color): void
-    {
-        $this->authorizeEditor();
-        abort_unless(isset($this->elements[$index]) && $this->elements[$index]['type'] === 'image', 404);
-        abort_unless(array_key_exists($color, LogicalColors::REFERENCE_HEX), 422);
-        abort_unless(is_array($this->elements[$index]['settings'] ?? null), 422);
-
-        $this->elements[$index]['settings']['palette_color'] = LogicalColors::REFERENCE_HEX[$color];
+        return ContentPalette::forContent($this->contentId);
     }
 
     public function addElement(): void
@@ -313,14 +304,76 @@ new #[Title('Content editor')] class extends Component
         abort_unless(is_string($userId), 403);
 
         $this->resetErrorBag('preview');
-        $png = $renderer->render(array_values($this->elements), $this->baseWidth, $this->baseHeight, showElementBounds: $showElementBounds, language: $content->language, contentId: $content->id, showMissingImagePlaceholders: true);
-        $this->previewWarnings = $renderer->imageWarnings();
+        $elements = ContentPalette::resolveElements(array_values($this->elements), $this->palette);
+        $images = [];
+        $renderedAt = now(config()->string('app.timezone'))->toImmutable();
+        foreach ($elements as $index => &$element) {
+            if (($element['enabled'] ?? true) === false) {
+                continue;
+            }
+            $settings = is_array($element['settings'] ?? null) ? $element['settings'] : [];
+            if (($element['type'] ?? null) === 'datetime') {
+                $element['type'] = 'text';
+                $settings['text'] = $renderer->dateTimeElementText($settings, $renderedAt, $content->language);
+                $element['settings'] = $settings;
+            } elseif (($element['type'] ?? null) === 'image') {
+                $images[$index] = $renderer->resolveImage($settings, $content->id, $this->baseWidth, $this->baseHeight);
+            }
+        }
+        unset($element);
+        $kind = $showElementBounds ? 'border' : 'layout';
+        $fingerprint = hash('sha256', serialize([$elements, $images, $this->baseWidth, $this->baseHeight, $content->language, $this->palette]));
+        $previous = $this->previewResults[$kind] ?? null;
+        if (is_array($previous) && hash_equals($previous['fingerprint'], $fingerprint) && $previewImages->get($content->id, $userId, $previous['token']) !== null) {
+            $this->renderedPreviewToken = $previous['token'];
+            $this->previewWarnings = $previous['warnings'];
+            $this->previewHasMissingImages = $previous['missing'];
+        } else {
+            $png = $renderer->render($elements, $this->baseWidth, $this->baseHeight, showElementBounds: $showElementBounds, language: $content->language, contentId: $content->id, showMissingImagePlaceholders: true, resolvedImages: $images);
+            $this->previewWarnings = $renderer->imageWarnings();
+            $this->renderedPreviewToken = $previewImages->put($content->id, $userId, $png);
+            $this->previewHasMissingImages = $renderer->hasMissingImages();
+            $this->previewResults[$kind] = [
+                'fingerprint' => $fingerprint,
+                'token' => $this->renderedPreviewToken,
+                'warnings' => $this->previewWarnings,
+                'missing' => $this->previewHasMissingImages,
+            ];
+        }
         if ($this->previewWarnings !== []) {
             $this->addError('preview', implode(' ', $this->previewWarnings));
         }
-        $this->renderedPreviewToken = $previewImages->put($content->id, $userId, $png);
-        $this->previewSignature = $this->elementsSignature();
-        $this->previewHasMissingImages = $renderer->hasMissingImages();
+        $this->previewSignature = $this->previewSignature();
+    }
+
+    public function displayPreview(BaseContentRenderer $renderer, PreviewImageStore $previewImages): void
+    {
+        $content = $this->authorizeEditor();
+        $this->contentLanguage = $content->language;
+        $this->validateElements();
+        $userId = Auth::id();
+        abort_unless(is_string($userId), 403);
+
+        $content = clone $content;
+        abort_if($this->baseWidth < 1 || $this->baseHeight < 1, 422, 'Invalid content dimensions.');
+        $content->base_width = $this->baseWidth;
+        $content->base_height = $this->baseHeight;
+        $content->layout = array_merge($this->layout, ['elements' => array_values($this->elements)]);
+        $this->resetErrorBag('preview');
+        try {
+            $snapshot = $renderer->previewSnapshot($content);
+        } catch (Throwable $exception) {
+            report($exception);
+            $this->renderedPreviewToken = null;
+            $this->previewSignature = null;
+            $this->addError('preview', __('The display preview could not be generated.'));
+
+            return;
+        }
+        $this->renderedPreviewToken = $previewImages->put($content->id, $userId, $snapshot->png);
+        $this->previewSignature = $this->previewSignature();
+        $this->previewHasMissingImages = $snapshot->missingImages;
+        $this->previewWarnings = [];
     }
 
     public function save(): mixed
@@ -374,7 +427,9 @@ new #[Title('Content editor')] class extends Component
         $this->imageUploads = [];
         $this->imageChangeNotices = [];
         $this->previewWarnings = [];
+        $this->showConflictDialog = false;
         $this->loadContent($content);
+        $this->resetErrorBag();
         $this->dispatch('content-editor-clean');
     }
 
@@ -382,9 +437,10 @@ new #[Title('Content editor')] class extends Component
     {
         Gate::authorize('create', Content::class);
         $this->authorizeEditor();
+        abort_unless($this->conflictMessage !== null, 403);
         $this->validateElements();
 
-        if ($this->previewSignature === null || ! hash_equals($this->previewSignature, $this->elementsSignature())) {
+        if ($this->previewSignature === null || ! hash_equals($this->previewSignature, $this->previewSignature())) {
             $this->addError('preview', __('Preview the current layout before saving.'));
 
             return null;
@@ -395,6 +451,7 @@ new #[Title('Content editor')] class extends Component
             return null;
         }
 
+        $this->newContentName = trim($this->newContentName);
         $this->validate([
             'newContentName' => ['required', 'string', 'max:150'],
         ]);
@@ -402,30 +459,81 @@ new #[Title('Content editor')] class extends Component
         $user = Auth::user();
         abort_unless($user instanceof User, 403);
 
-        $source = Content::query()->findOrFail($this->contentId);
-        Gate::authorize('update', $source);
+        $copiedContentId = null;
+        try {
+            $content = DB::transaction(function () use ($user, $images, &$copiedContentId): Content {
+                $source = Content::query()->lockForUpdate()->findOrFail($this->contentId);
+                Gate::authorize('update', $source);
+                abort_if(hash_equals($this->loadedVersion, $this->contentVersion($source)), 409, 'The content no longer has a save conflict.');
+                unset($this->palette);
+                $this->validate($this->elementRules());
+                if ($source->language !== $this->contentLanguage || $this->previewSignature === null || ! hash_equals($this->previewSignature, $this->previewSignature())) {
+                    throw ValidationException::withMessages(['preview' => __('Preview the current layout before saving.')]);
+                }
+                $colors = DB::table('content_logical_color')->where('content_id', $source->id)->pluck('logical_color_id');
+                if ($colors->isEmpty()) {
+                    throw ValidationException::withMessages(['preview' => __('Save at least one content color before duplicating.')]);
+                }
 
-        $content = DB::transaction(function () use ($source, $user, $images): Content {
-            $content = $source->replicate();
-            $content->name = trim($this->newContentName);
-            $content->layout = [];
-            $content->last_editor_id = $user->id;
-            $content->last_editor_name = $user->name;
-            $content->last_changed_at = now();
-            $content->save();
-            $content->layout = $images->copyLayout(array_merge($this->layout, ['elements' => array_values($this->elements)]), $source->id, $content->id);
-            $content->save();
-            $content->users()->attach($user->id);
+                $content = new Content([
+                    'name' => $this->newContentName,
+                    'description' => $source->description,
+                    'active' => true,
+                    'base_width' => $this->baseWidth,
+                    'base_height' => $this->baseHeight,
+                    'rotation' => $source->rotation,
+                    'rendering_mode' => $source->rendering_mode,
+                    'schedule_interval' => $source->schedule_interval,
+                    'language' => $source->language,
+                    'data_source' => $source->data_source,
+                    'layout' => null,
+                ]);
+                $content->creator_id = $user->id;
+                $content->creator_name = $user->name;
+                $content->last_editor_id = $user->id;
+                $content->last_editor_name = $user->name;
+                $content->last_changed_at = now();
+                $content->save();
+                foreach ($colors as $colorId) {
+                    DB::table('content_logical_color')->insert([
+                        'content_id' => $content->id,
+                        'logical_color_id' => $colorId,
+                    ]);
+                }
+                $copiedContentId = $content->id;
+                $content->layout = $images->copyLayout(array_merge($this->layout, ['elements' => array_values($this->elements)]), $source->id, $content->id);
+                $content->save();
+                $content->users()->attach($user->id);
+                dispatch(new GenerateOverviewPreview($content->id, GenerateOverviewPreview::layoutHash($content)));
 
-            return $content;
-        });
+                return $content;
+            });
+        } catch (\Throwable $exception) {
+            if ($copiedContentId !== null) {
+                report_unless(Storage::disk('local')->deleteDirectory('content-images/'.$copiedContentId), new \RuntimeException('Could not remove images from the failed content duplication.'));
+            }
+
+            throw $exception;
+        }
 
         return $this->redirect(route('contents.editor', $content), navigate: true);
     }
 
     public function isPreviewCurrent(): bool
     {
-        return $this->previewSignature !== null && hash_equals($this->previewSignature, $this->elementsSignature());
+        return $this->previewSignature !== null && hash_equals($this->previewSignature, $this->previewSignature());
+    }
+
+    public function showFullSizePreview(): void
+    {
+        $this->authorizeEditor();
+        if ($this->previewImageUrl() === null) {
+            $this->addError('preview', __('Preview the current layout before opening it at original size.'));
+
+            return;
+        }
+
+        $this->dispatch('modal-show', name: 'full-size-preview', scope: $this->getId());
     }
 
     public function previewWidth(): int
@@ -450,48 +558,15 @@ new #[Title('Content editor')] class extends Component
         ]);
     }
 
-    public function openFinalView(ContentLayoutRenderer $renderer, PreviewImageStore $previewImages): mixed
+    private function defaultColor(): string
     {
-        $content = $this->authorizeEditor();
-        if ($this->contentLanguage !== $content->language) {
-            $this->contentLanguage = $content->language;
-            $this->previewSignature = null;
+        foreach ($this->palette as $id => $color) {
+            if (strtolower(trim($color['name'])) !== 'white') {
+                return $id;
+            }
         }
-        $this->validateElements();
-        $userId = Auth::id();
-        abort_unless(is_string($userId), 403);
 
-        $editorPreviewToken = $this->renderedPreviewToken;
-        $editorPreviewSignature = $this->previewSignature;
-        $editorPreviewMissingImages = $this->previewHasMissingImages;
-        $editorPreviewWarnings = $this->previewWarnings;
-        $this->resetErrorBag('preview');
-        $png = $renderer->render(array_values($this->elements), $this->baseWidth, $this->baseHeight, language: $content->language, contentId: $content->id);
-        if ($renderer->imageWarnings() !== []) {
-            $this->addError('preview', implode(' ', $renderer->imageWarnings()));
-        }
-        $imageToken = $previewImages->put($content->id, $userId, $png);
-        $this->renderedPreviewToken = $imageToken;
-        $this->previewSignature = $this->elementsSignature();
-        $this->previewHasMissingImages = $renderer->hasMissingImages();
-
-        session()->flash('content-layout-preview-'.$this->contentId, [
-            'width' => $this->baseWidth,
-            'height' => $this->baseHeight,
-            'rotation' => $this->contentRotation,
-            'imageToken' => $imageToken,
-            'elements' => array_values($this->elements),
-            'newContentName' => $this->newContentName,
-            'loadedVersion' => $this->loadedVersion,
-            'missingImages' => $this->previewHasMissingImages,
-            'editorPreviewToken' => $editorPreviewToken,
-            'editorPreviewSignature' => $editorPreviewSignature,
-            'editorPreviewMissingImages' => $editorPreviewMissingImages,
-            'editorPreviewWarnings' => $editorPreviewWarnings,
-            'imageChangeNotices' => $this->imageChangeNotices,
-        ]);
-
-        return $this->redirect(route('contents.preview', $this->contentId), navigate: true);
+        return array_key_first($this->palette) ?? throw new RuntimeException('The content palette has no white color.');
     }
 
     private function useImageUpload(int $index, ContentImages $images): void
@@ -528,6 +603,7 @@ new #[Title('Content editor')] class extends Component
     {
         $this->authorizeEditor();
         $this->validateElements();
+        $this->conflictMessage = null;
 
         $user = Auth::user();
         abort_unless($user instanceof User, 403);
@@ -535,8 +611,13 @@ new #[Title('Content editor')] class extends Component
         $content = DB::transaction(function () use ($user): Content {
             $content = Content::query()->lockForUpdate()->findOrFail($this->contentId);
             Gate::authorize('update', $content);
+            unset($this->palette);
+            $this->validate($this->elementRules());
 
             if (! hash_equals($this->loadedVersion, $this->contentVersion($content))) {
+                if ($content->language !== $this->contentLanguage) {
+                    $this->previewSignature = null;
+                }
                 $lastChangedAt = $content->last_changed_at;
                 $updatedAt = $content->updated_at;
                 $name = is_string($content->last_editor_name) ? $content->last_editor_name : (string) __('Another user');
@@ -545,7 +626,7 @@ new #[Title('Content editor')] class extends Component
                     'name' => $name,
                     'time' => $time,
                 ]);
-                $this->addError('conflict', $this->conflictMessage);
+                $this->showConflictDialog = true;
 
                 return $content;
             }
@@ -555,6 +636,7 @@ new #[Title('Content editor')] class extends Component
             $content->last_editor_name = $user->name;
             $content->last_changed_at = now();
             $content->save();
+            dispatch(new GenerateOverviewPreview($content->id, GenerateOverviewPreview::layoutHash($content)));
 
             return $content;
         });
@@ -606,34 +688,6 @@ new #[Title('Content editor')] class extends Component
         }
     }
 
-    private function restorePreviewDraft(mixed $draft): void
-    {
-        if ($draft === null) {
-            return;
-        }
-
-        abort_unless(is_array($draft) && is_int($draft['width'] ?? null) && $draft['width'] > 0 && is_int($draft['height'] ?? null) && $draft['height'] > 0 && is_array($draft['elements'] ?? null) && is_string($draft['imageToken'] ?? null) && is_string($draft['newContentName'] ?? null) && is_string($draft['loadedVersion'] ?? null), 422, 'Content preview draft is invalid.');
-
-        $this->elements = $this->normalizeElements($draft['elements']);
-        $this->renderedPreviewToken = is_string($draft['editorPreviewToken'] ?? null) ? $draft['editorPreviewToken'] : null;
-        $this->newContentName = $draft['newContentName'];
-        $this->loadedVersion = $draft['loadedVersion'];
-        $this->previewSignature = is_string($draft['editorPreviewSignature'] ?? null) ? $draft['editorPreviewSignature'] : null;
-        $this->previewHasMissingImages = ($draft['editorPreviewMissingImages'] ?? false) === true;
-        $warnings = $draft['editorPreviewWarnings'] ?? [];
-        abort_unless(is_array($warnings) && array_is_list($warnings), 422, 'Editor preview warnings are invalid.');
-        foreach ($warnings as $warning) {
-            abort_unless(is_string($warning), 422, 'Editor preview warnings are invalid.');
-        }
-        $this->previewWarnings = $warnings;
-        $notices = $draft['imageChangeNotices'] ?? [];
-        abort_unless(is_array($notices), 422, 'Image change notices are invalid.');
-        foreach ($notices as $index => $notice) {
-            abort_unless(is_int($index) && in_array($notice, ['uploaded', 'removed'], true), 422, 'Image change notices are invalid.');
-        }
-        $this->imageChangeNotices = $notices;
-    }
-
     /**
      * @return array{name: string, type: string, x: int, y: int, width: int, height: int, anchor: string, rotation: int, enabled: bool, style: array<string, mixed>, settings: array<string, mixed>}
      */
@@ -650,7 +704,7 @@ new #[Title('Content editor')] class extends Component
             'rotation' => 0,
             'enabled' => true,
             'style' => [
-                'color' => '#000000',
+                'color' => $this->defaultColor(),
                 'font_family' => 'lato',
                 'font_size' => 24,
                 'bold' => false,
@@ -678,13 +732,13 @@ new #[Title('Content editor')] class extends Component
             'news' => ['source' => '', 'items' => 5],
             'weather' => ['location' => '', 'units' => 'metric'],
             'calendar' => ['source' => '', 'days' => 7],
-            'image' => ['source_type' => 'upload', 'asset' => '', 'url' => '', 'mode' => 'contain', 'palette_mode' => 'all', 'palette_color' => '#000000'],
+            'image' => ['source_type' => 'upload', 'asset' => '', 'url' => '', 'mode' => 'contain', 'palette_mode' => 'all', 'palette_color' => $this->defaultColor()],
             'shape' => [
                 'shape' => 'rectangle',
                 'fill_type' => 'solid',
-                'fill_color' => '#000000',
-                'fill_color_2' => '#FFFFFF',
-                'stroke_color' => '#000000',
+                'fill_color' => $this->defaultColor(),
+                'fill_color_2' => $this->defaultColor(),
+                'stroke_color' => $this->defaultColor(),
                 'stroke_width' => 1,
                 'gradient_type' => 'linear',
                 'gradient_angle' => 0,
@@ -694,7 +748,7 @@ new #[Title('Content editor')] class extends Component
                 'inner_radius_ratio' => 0.45,
             ],
             'icon' => ['icon' => 'house'],
-            'qr' => ['value' => '', 'qr_type' => 'text', 'qr_data' => ['security' => 'WPA', 'hidden' => false], 'color' => '#000000', 'inverted' => false],
+            'qr' => ['value' => '', 'qr_type' => 'text', 'qr_data' => ['security' => 'WPA', 'hidden' => false], 'color' => $this->defaultColor(), 'inverted' => false],
             'barcode' => ['value' => '', 'format' => 'code128', 'show_text' => true],
             'chart' => ['chart_type' => 'bar', 'data' => '1,2,3'],
             default => [],
@@ -784,7 +838,7 @@ new #[Title('Content editor')] class extends Component
             'elements.*.rotation' => ['required', 'numeric', 'min:-3600', 'max:3600'],
             'elements.*.enabled' => ['required', 'boolean'],
             'elements.*.style' => ['required', 'array'],
-            'elements.*.style.color' => ['required', 'string', 'regex:/^#[0-9A-Fa-f]{6}$/'],
+            'elements.*.style.color' => ['required', 'string', Rule::in(array_keys($this->palette))],
             'elements.*.style.font_family' => ['required', 'string', Rule::in(array_keys(ManagedFontCatalog::families()))],
             'elements.*.style.font_size' => ['required', 'integer', 'min:1', 'max:512'],
             'elements.*.style.bold' => ['required', 'boolean'],
@@ -812,7 +866,11 @@ new #[Title('Content editor')] class extends Component
             'elements.*.settings.mode' => ['nullable', 'string', Rule::in(['fill', 'contain', 'cover', 'none'])],
             'elements.*.settings.dithering' => ['nullable', 'string', Rule::in(ElementDither::METHODS)],
             'elements.*.settings.palette_mode' => ['nullable', 'string', Rule::in(['all', 'single'])],
-            'elements.*.settings.palette_color' => ['nullable', 'string', 'regex:/^#[0-9A-Fa-f]{6}$/'],
+            'elements.*.settings.palette_color' => ['nullable', 'string', Rule::in(array_keys($this->palette))],
+            'elements.*.settings.color' => ['nullable', 'string', Rule::in(array_keys($this->palette))],
+            'elements.*.settings.stroke_color' => ['nullable', 'string', Rule::in(array_keys($this->palette))],
+            'elements.*.settings.fill_color' => ['nullable', 'string', Rule::in(array_keys($this->palette))],
+            'elements.*.settings.fill_color_2' => ['nullable', 'string', Rule::in(array_keys($this->palette))],
             'elements.*.settings.icon' => ['nullable', 'string', 'max:100'],
             'elements.*.settings.value' => ['nullable', 'string', 'max:2000'],
             'elements.*.settings.chart_type' => ['nullable', 'string', Rule::in(['bar', 'line', 'pie'])],
@@ -825,7 +883,7 @@ new #[Title('Content editor')] class extends Component
             }
             if (($element['type'] ?? null) === 'image') {
                 $rules["elements.$index.settings.palette_mode"] = ['required', 'string', Rule::in(['all', 'single'])];
-                $rules["elements.$index.settings.palette_color"] = ['required', 'string', 'regex:/^#[0-9A-Fa-f]{6}$/'];
+                $rules["elements.$index.settings.palette_color"] = ['required', 'string', Rule::in(array_keys($this->palette))];
             }
             if ($this->contentLanguage === 'individual' && in_array($element['type'] ?? null, self::LOCALIZED_ELEMENT_TYPES, true)) {
                 $rules["elements.$index.settings.language"] = ['required', 'string', Rule::in(['en', 'de'])];
@@ -836,7 +894,7 @@ new #[Title('Content editor')] class extends Component
             }
 
             if (($element['type'] ?? null) === 'qr') {
-                $rules["elements.$index.settings.color"] = ['required', 'string', 'regex:/^#[0-9A-Fa-f]{6}$/'];
+                $rules["elements.$index.settings.color"] = ['required', 'string', Rule::in(array_keys($this->palette))];
                 $rules["elements.$index.settings.inverted"] = ['required', 'boolean'];
                 $rules["elements.$index.settings.value"][] = function (string $attribute, mixed $value, \Closure $fail): void {
                     if ($value !== null && $value !== '' && (! is_string($value) || ! QrCodeMatrix::supportsValue($value))) {
@@ -879,9 +937,9 @@ new #[Title('Content editor')] class extends Component
                 $shapeRules = [
                     'shape' => ['required', 'string', Rule::in(['rectangle', 'circle', 'line', 'polygon', 'star'])],
                     'fill_type' => ['required', 'string', Rule::in(['none', 'solid', 'gradient'])],
-                    'fill_color' => ['required', 'string', 'regex:/^(#[0-9A-Fa-f]{6}|black|white|red|yellow)$/'],
-                    'fill_color_2' => ['required', 'string', 'regex:/^(#[0-9A-Fa-f]{6}|black|white|red|yellow)$/'],
-                    'stroke_color' => ['required', 'string', 'regex:/^(#[0-9A-Fa-f]{6}|black|white|red|yellow)$/'],
+                    'fill_color' => ['required', 'string', Rule::in(array_keys($this->palette))],
+                    'fill_color_2' => ['required', 'string', Rule::in(array_keys($this->palette))],
+                    'stroke_color' => ['required', 'string', Rule::in(array_keys($this->palette))],
                     'stroke_width' => ['required', 'integer', 'min:0', 'max:100'],
                     'gradient_type' => ['required', 'string', Rule::in(['linear', 'radial'])],
                     'gradient_angle' => ['required', 'numeric', 'min:-360', 'max:360'],
@@ -927,7 +985,6 @@ new #[Title('Content editor')] class extends Component
         $this->contentLanguage = $content->language;
         $this->baseWidth = $content->base_width;
         $this->baseHeight = $content->base_height;
-        $this->contentRotation = $content->rotation;
         $this->newContentName = $content->name.' copy';
         $this->layout = is_array($content->layout) ? $content->layout : [];
 
@@ -948,10 +1005,6 @@ new #[Title('Content editor')] class extends Component
             $storedFontFamily = $normalized['style']['font_family'];
             if (is_string($storedFontFamily)) {
                 $normalized['style']['font_family'] = ManagedFontCatalog::normalize($storedFontFamily);
-            }
-            $storedColor = $normalized['style']['color'];
-            if (is_string($storedColor) && array_key_exists($storedColor, LogicalColors::REFERENCE_HEX)) {
-                $normalized['style']['color'] = LogicalColors::REFERENCE_HEX[$storedColor];
             }
             $storedSettings = is_array($element['settings'] ?? null) ? $this->normalizeElementData($element['settings']) : [];
             if ($type === 'shape') {
@@ -992,21 +1045,6 @@ new #[Title('Content editor')] class extends Component
     }
 
     /**
-     * @param  array<mixed, mixed>  $elements
-     * @return array<int, array<string, mixed>>
-     */
-    private function normalizeElements(array $elements): array
-    {
-        $normalizedElements = [];
-        foreach ($elements as $element) {
-            abort_unless(is_array($element), 422, 'Content preview draft elements must contain objects.');
-            $normalizedElements[] = $this->normalizeElementData($element);
-        }
-
-        return $normalizedElements;
-    }
-
-    /**
      * @param  array<mixed, mixed>  $element
      * @return array<string, mixed>
      */
@@ -1042,6 +1080,11 @@ new #[Title('Content editor')] class extends Component
     private function elementsSignature(): string
     {
         return hash('sha256', serialize($this->elements));
+    }
+
+    private function previewSignature(): string
+    {
+        return hash('sha256', serialize([$this->elements, $this->palette]));
     }
 };
 ?>
@@ -1097,8 +1140,8 @@ new #[Title('Content editor')] class extends Component
             </flux:subheading>
         </div>
         <div class="flex flex-wrap gap-2">
-            <flux:button variant="outline" href="{{ route('contents.show', $contentId) }}" wire:navigate>
-                {{ __('Back to content') }}
+            <flux:button variant="outline" href="{{ route('contents.index') }}" wire:navigate>
+                {{ __('Back to contents') }}
             </flux:button>
             <flux:button variant="outline" href="{{ route('contents.settings', $contentId) }}" wire:navigate>
                 {{ __('Settings') }}
@@ -1111,7 +1154,7 @@ new #[Title('Content editor')] class extends Component
     </div>
 
     @if ($conflictMessage)
-        <flux:callout variant="warning" icon="exclamation-triangle">
+        <flux:callout variant="warning" icon="triangle-exclamation-point">
             <flux:callout.heading>{{ __('The content changed while you were editing.') }}</flux:callout.heading>
             <flux:callout.text>{{ $conflictMessage }}</flux:callout.text>
             <x-slot name="actions">
@@ -1133,10 +1176,6 @@ new #[Title('Content editor')] class extends Component
             @endforeach
         </flux:callout>
     @endif
-    @error('conflict')
-        <flux:callout variant="warning">{{ $message }}</flux:callout>
-    @enderror
-
     <div class="grid gap-6 xl:grid-cols-[minmax(0,1.3fr)_minmax(20rem,0.7fr)]">
         <div class="flex flex-col gap-4">
             @forelse ($elements as $index => $element)
@@ -1263,28 +1302,14 @@ new #[Title('Content editor')] class extends Component
 
                             <flux:input wire:model="elements.{{ $index }}.style.font_size" type="number"
                                 label="{{ __('Size') }}" min="1" max="512" />
-                            <flux:field>
-                                <flux:label>{{ __('Color (HEX)') }}</flux:label>
-                                <flux:input.group>
-                                    <flux:input wire:model="elements.{{ $index }}.style.color"
-                                        placeholder="#000000" />
-                                    <flux:dropdown position="bottom" align="end">
-                                        <flux:button type="button" variant="outline" icon="chevron-down"
-                                            aria-label="{{ __('Choose logical color') }}"
-                                            title="{{ __('Choose logical color') }}" />
-                                        <flux:menu>
-                                            @foreach ($this->logicalColors() as $color => $label)
-                                                <flux:menu.item as="button" type="button"
-                                                    wire:click="setLogicalColor({{ $index }}, '{{ $color }}')"
-                                                    data-editor-change="true">
-                                                    {{ $label }}
-                                                </flux:menu.item>
-                                            @endforeach
-                                        </flux:menu>
-                                    </flux:dropdown>
-                                </flux:input.group>
-                                <flux:error name="elements.{{ $index }}.style.color" />
-                            </flux:field>
+                            <flux:select wire:model="elements.{{ $index }}.style.color"
+                                label="{{ __('Color') }}">
+                                @foreach ($this->palette as $id => $color)
+                                    <flux:select.option :value="$id">{{ $color['name'] }}
+                                        ({{ $color['hex'] }})
+                                    </flux:select.option>
+                                @endforeach
+                            </flux:select>
                             <flux:select wire:model="elements.{{ $index }}.style.align"
                                 label="{{ __('Horizontal alignment') }}">
                                 <flux:select.option value="left">{{ __('Left') }}</flux:select.option>
@@ -1320,28 +1345,14 @@ new #[Title('Content editor')] class extends Component
                         <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
                             <flux:input wire:model="elements.{{ $index }}.style.font_size" type="number"
                                 label="{{ __('Size') }}" min="1" max="512" />
-                            <flux:field>
-                                <flux:label>{{ __('Color (HEX)') }}</flux:label>
-                                <flux:input.group>
-                                    <flux:input wire:model="elements.{{ $index }}.style.color"
-                                        placeholder="#000000" />
-                                    <flux:dropdown position="bottom" align="end">
-                                        <flux:button type="button" variant="outline" icon="chevron-down"
-                                            aria-label="{{ __('Choose logical color') }}"
-                                            title="{{ __('Choose logical color') }}" />
-                                        <flux:menu>
-                                            @foreach ($this->logicalColors() as $color => $label)
-                                                <flux:menu.item as="button" type="button"
-                                                    wire:click="setLogicalColor({{ $index }}, '{{ $color }}')"
-                                                    data-editor-change="true">
-                                                    {{ $label }}
-                                                </flux:menu.item>
-                                            @endforeach
-                                        </flux:menu>
-                                    </flux:dropdown>
-                                </flux:input.group>
-                                <flux:error name="elements.{{ $index }}.style.color" />
-                            </flux:field>
+                            <flux:select wire:model="elements.{{ $index }}.style.color"
+                                label="{{ __('Color') }}">
+                                @foreach ($this->palette as $id => $color)
+                                    <flux:select.option :value="$id">{{ $color['name'] }}
+                                        ({{ $color['hex'] }})
+                                    </flux:select.option>
+                                @endforeach
+                            </flux:select>
                             <flux:select wire:model="elements.{{ $index }}.style.align"
                                 label="{{ __('Horizontal alignment') }}">
                                 <flux:select.option value="left">{{ __('Left') }}</flux:select.option>
@@ -1433,33 +1444,20 @@ new #[Title('Content editor')] class extends Component
                                 <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
                                     <flux:select wire:model.live="elements.{{ $index }}.settings.palette_mode"
                                         label="{{ __('Image colors') }}">
-                                        <flux:select.option value="all">{{ __('All display colors') }}
+                                        <flux:select.option value="all">{{ __('All content colors') }}
                                         </flux:select.option>
                                         <flux:select.option value="single">{{ __('One color and background') }}
                                         </flux:select.option>
                                     </flux:select>
                                     @if (($element['settings']['palette_mode'] ?? 'all') === 'single')
-                                        <flux:field>
-                                            <flux:label>{{ __('Image color (HEX)') }}</flux:label>
-                                            <flux:input.group>
-                                                <flux:input
-                                                    wire:model="elements.{{ $index }}.settings.palette_color"
-                                                    placeholder="#000000" />
-                                                <flux:dropdown position="bottom" align="end">
-                                                    <flux:button type="button" variant="outline" icon="chevron-down"
-                                                        aria-label="{{ __('Choose logical color') }}" />
-                                                    <flux:menu>
-                                                        @foreach ($this->logicalColors() as $color => $label)
-                                                            <flux:menu.item as="button" type="button"
-                                                                wire:click="setImagePaletteColor({{ $index }}, '{{ $color }}')"
-                                                                data-editor-change="true">{{ $label }}
-                                                            </flux:menu.item>
-                                                        @endforeach
-                                                    </flux:menu>
-                                                </flux:dropdown>
-                                            </flux:input.group>
-                                            <flux:error name="elements.{{ $index }}.settings.palette_color" />
-                                        </flux:field>
+                                        <flux:select wire:model="elements.{{ $index }}.settings.palette_color"
+                                            label="{{ __('Image color') }}">
+                                            @foreach ($this->palette as $id => $color)
+                                                <flux:select.option :value="$id">{{ $color['name'] }}
+                                                    ({{ $color['hex'] }})
+                                                </flux:select.option>
+                                            @endforeach
+                                        </flux:select>
                                     @endif
                                     <flux:select wire:model.live="elements.{{ $index }}.settings.mode"
                                         label="{{ __('Image display mode') }}">
@@ -1570,27 +1568,14 @@ new #[Title('Content editor')] class extends Component
                                         type="number" label="{{ __('Stroke width') }}" min="0"
                                         max="100" />
                                     @if (!is_numeric($element['settings']['stroke_width']) || (float) $element['settings']['stroke_width'] !== 0.0)
-                                        <flux:field>
-                                            <flux:label>{{ __('Stroke color') }}</flux:label>
-                                            <flux:input.group>
-                                                <flux:input
-                                                    wire:model="elements.{{ $index }}.settings.stroke_color"
-                                                    placeholder="#000000" />
-                                                <flux:dropdown position="bottom" align="end">
-                                                    <flux:button type="button" variant="outline" icon="chevron-down"
-                                                        aria-label="{{ __('Choose logical color') }}" />
-                                                    <flux:menu>
-                                                        @foreach ($this->logicalColors() as $color => $colorLabel)
-                                                            <flux:menu.item as="button" type="button"
-                                                                wire:click="setShapeColor({{ $index }}, 'stroke_color', '{{ $color }}')"
-                                                                data-editor-change="true">{{ $colorLabel }}
-                                                            </flux:menu.item>
-                                                        @endforeach
-                                                    </flux:menu>
-                                                </flux:dropdown>
-                                            </flux:input.group>
-                                            <flux:error name="elements.{{ $index }}.settings.stroke_color" />
-                                        </flux:field>
+                                        <flux:select wire:model="elements.{{ $index }}.settings.stroke_color"
+                                            label="{{ __('Stroke color') }}">
+                                            @foreach ($this->palette as $id => $color)
+                                                <flux:select.option :value="$id">{{ $color['name'] }}
+                                                    ({{ $color['hex'] }})
+                                                </flux:select.option>
+                                            @endforeach
+                                        </flux:select>
                                     @endif
                                     @if ($element['settings']['shape'] !== 'line')
                                         <flux:select
@@ -1609,29 +1594,15 @@ new #[Title('Content editor')] class extends Component
                                             $element['settings']['shape'] !== 'line' &&
                                                 $element['settings']['fill_type'] !== 'none' &&
                                                 ($field !== 'fill_color_2' || $element['settings']['fill_type'] === 'gradient'))
-                                            <flux:field>
-                                                <flux:label>{{ $label }}</flux:label>
-                                                <flux:input.group>
-                                                    <flux:input
-                                                        wire:model="elements.{{ $index }}.settings.{{ $field }}"
-                                                        placeholder="#000000" />
-                                                    <flux:dropdown position="bottom" align="end">
-                                                        <flux:button type="button" variant="outline"
-                                                            icon="chevron-down"
-                                                            aria-label="{{ __('Choose logical color') }}" />
-                                                        <flux:menu>
-                                                            @foreach ($this->logicalColors() as $color => $colorLabel)
-                                                                <flux:menu.item as="button" type="button"
-                                                                    wire:click="setShapeColor({{ $index }}, '{{ $field }}', '{{ $color }}')"
-                                                                    data-editor-change="true">{{ $colorLabel }}
-                                                                </flux:menu.item>
-                                                            @endforeach
-                                                        </flux:menu>
-                                                    </flux:dropdown>
-                                                </flux:input.group>
-                                                <flux:error
-                                                    name="elements.{{ $index }}.settings.{{ $field }}" />
-                                            </flux:field>
+                                            <flux:select
+                                                wire:model="elements.{{ $index }}.settings.{{ $field }}"
+                                                :label="$label">
+                                                @foreach ($this->palette as $id => $color)
+                                                    <flux:select.option :value="$id">{{ $color['name'] }}
+                                                        ({{ $color['hex'] }})
+                                                    </flux:select.option>
+                                                @endforeach
+                                            </flux:select>
                                         @endif
                                     @endforeach
                                     @if ($element['settings']['shape'] !== 'line' && $element['settings']['fill_type'] === 'gradient')
@@ -1681,28 +1652,14 @@ new #[Title('Content editor')] class extends Component
                                             </flux:select.option>
                                         @endforeach
                                     </flux:select>
-                                    <flux:field>
-                                        <flux:label>{{ __('Color (HEX)') }}</flux:label>
-                                        <flux:input.group>
-                                            <flux:input wire:model="elements.{{ $index }}.settings.color"
-                                                placeholder="#000000" />
-                                            <flux:dropdown position="bottom" align="end">
-                                                <flux:button type="button" variant="outline" icon="chevron-down"
-                                                    aria-label="{{ __('Choose logical color') }}"
-                                                    title="{{ __('Choose logical color') }}" />
-                                                <flux:menu>
-                                                    @foreach ($this->logicalColors() as $color => $label)
-                                                        <flux:menu.item as="button" type="button"
-                                                            wire:click="setQrColor({{ $index }}, '{{ $color }}')"
-                                                            data-editor-change="true">
-                                                            {{ $label }}
-                                                        </flux:menu.item>
-                                                    @endforeach
-                                                </flux:menu>
-                                            </flux:dropdown>
-                                        </flux:input.group>
-                                        <flux:error name="elements.{{ $index }}.settings.color" />
-                                    </flux:field>
+                                    <flux:select wire:model="elements.{{ $index }}.settings.color"
+                                        label="{{ __('Color') }}">
+                                        @foreach ($this->palette as $id => $color)
+                                            <flux:select.option :value="$id">{{ $color['name'] }}
+                                                ({{ $color['hex'] }})
+                                            </flux:select.option>
+                                        @endforeach
+                                    </flux:select>
                                     <div class="self-center">
                                         <flux:checkbox wire:model="elements.{{ $index }}.settings.inverted"
                                             label="{{ __('Inverted') }}" />
@@ -1844,28 +1801,14 @@ new #[Title('Content editor')] class extends Component
                                     </flux:select>
                                     <flux:error name="elements.{{ $index }}.settings.value" />
                                     <flux:error name="elements.{{ $index }}.settings.format" />
-                                    <flux:field>
-                                        <flux:label>{{ __('Color (HEX)') }}</flux:label>
-                                        <flux:input.group>
-                                            <flux:input wire:model="elements.{{ $index }}.style.color"
-                                                placeholder="#000000" />
-                                            <flux:dropdown position="bottom" align="end">
-                                                <flux:button type="button" variant="outline" icon="chevron-down"
-                                                    aria-label="{{ __('Choose logical color') }}"
-                                                    title="{{ __('Choose logical color') }}" />
-                                                <flux:menu>
-                                                    @foreach ($this->logicalColors() as $color => $colorLabel)
-                                                        <flux:menu.item as="button" type="button"
-                                                            wire:click="setLogicalColor({{ $index }}, '{{ $color }}')"
-                                                            data-editor-change="true">
-                                                            {{ $colorLabel }}
-                                                        </flux:menu.item>
-                                                    @endforeach
-                                                </flux:menu>
-                                            </flux:dropdown>
-                                        </flux:input.group>
-                                        <flux:error name="elements.{{ $index }}.style.color" />
-                                    </flux:field>
+                                    <flux:select wire:model="elements.{{ $index }}.style.color"
+                                        label="{{ __('Color') }}">
+                                        @foreach ($this->palette as $id => $color)
+                                            <flux:select.option :value="$id">{{ $color['name'] }}
+                                                ({{ $color['hex'] }})
+                                            </flux:select.option>
+                                        @endforeach
+                                    </flux:select>
                                     <div class="self-center">
                                         <flux:checkbox wire:model="elements.{{ $index }}.settings.show_text"
                                             label="{{ __('Show human-readable text') }}" />
@@ -1888,6 +1831,27 @@ new #[Title('Content editor')] class extends Component
                                     <flux:input wire:model="elements.{{ $index }}.settings.data"
                                         label="{{ __('Data values') }}" maxlength="2000" />
                                 </div>
+                            @endif
+                            @if ($this->hiddenColorFields($element) !== [])
+                                <details>
+                                    <summary class="cursor-pointer text-sm">{{ __('Other stored colors') }}</summary>
+                                    <flux:text>
+                                        {{ __('These colors are preserved for other element settings and can also prevent removal from the content palette.') }}
+                                    </flux:text>
+                                    <div class="grid gap-4 pt-3 sm:grid-cols-2 lg:grid-cols-4">
+                                        @foreach ($this->hiddenColorFields($element) as $field => $label)
+                                            <flux:select
+                                                wire:model="elements.{{ $index }}.{{ $field }}"
+                                                :label="$label">
+                                                @foreach ($this->palette as $id => $color)
+                                                    <flux:select.option :value="$id">{{ $color['name'] }}
+                                                        ({{ $color['hex'] }})
+                                                    </flux:select.option>
+                                                @endforeach
+                                            </flux:select>
+                                        @endforeach
+                                    </div>
+                                </details>
                             @endif
                         </div>
                     @endif
@@ -1913,8 +1877,11 @@ new #[Title('Content editor')] class extends Component
 
                     @if ($this->isPreviewCurrent() && $this->previewImageUrl() !== null)
                         <div class="mt-4 overflow-auto rounded-lg bg-zinc-100 p-3 dark:bg-zinc-900">
-                            <x-content-layout-canvas :src="$this->previewImageUrl()" :width="$this->previewWidth()" :height="$this->previewHeight()"
-                                show-canvas-border />
+                            <button type="button" wire:click="showFullSizePreview" class="block w-full cursor-zoom-in"
+                                aria-label="{{ __('Open preview at original size') }}">
+                                <x-content-layout-canvas :src="$this->previewImageUrl()" :width="$this->previewWidth()" :height="$this->previewHeight()"
+                                    show-canvas-border />
+                            </button>
                         </div>
                     @else
                         <div
@@ -1932,29 +1899,92 @@ new #[Title('Content editor')] class extends Component
                             x-bind:disabled="imageUploading">
                             {{ __('Preview with border') }}
                         </flux:button>
-                        <flux:button variant="outline" icon="eye" wire:click="openFinalView"
-                            x-bind:disabled="imageUploading" data-navigation-approved="true">
-                            {{ __('Final preview') }}
+                        <flux:button variant="outline" icon="eye" wire:click="displayPreview"
+                            x-bind:disabled="imageUploading">
+                            {{ __('Display Preview') }}
                         </flux:button>
                     </div>
                 </div>
-
-                @can('create', App\Models\Content::class)
-                    <details class="rounded-xl border border-zinc-200 p-4 dark:border-zinc-700">
-                        <summary class="cursor-pointer font-medium">{{ __('Save as new content') }}</summary>
-                        <form wire:submit="saveAsNew" x-on:submit="navigationApproved = true"
-                            class="mt-4 flex flex-col gap-4">
-                            <flux:input wire:model="newContentName" label="{{ __('New content name') }}" required
-                                maxlength="150" />
-                            <flux:button type="submit" variant="outline"
-                                x-bind:disabled="imageUploading || @js(!$this->isPreviewCurrent())">
-                                {{ __('Create copy') }}
-                            </flux:button>
-                        </form>
-                    </details>
-                @endcan
             </aside>
         </div>
+
+        <flux:modal name="save-conflict" wire:model.self="showConflictDialog" :dismissible="false"
+            :escapable="false" :closable="false" class="md:min-w-md">
+            <div class="space-y-6">
+                <div class="space-y-2">
+                    <flux:heading size="lg">{{ __('The content changed while you were editing.') }}</flux:heading>
+                    <flux:text>{{ $conflictMessage }}</flux:text>
+                    @can('create', App\Models\Content::class)
+                        <flux:text>
+                            {{ __('Save your changes as a new content, reload the latest version, or stay in the editor.') }}
+                        </flux:text>
+                    @else
+                        <flux:text>{{ __('Reload the latest version or stay in the editor.') }}</flux:text>
+                    @endcan
+                </div>
+
+                @if ($errors->any())
+                    <flux:callout variant="danger">
+                        <ul class="list-inside list-disc space-y-1">
+                            @foreach ($errors->all() as $message)
+                                <li>{{ $message }}</li>
+                            @endforeach
+                        </ul>
+                    </flux:callout>
+                @endif
+
+                @can('create', App\Models\Content::class)
+                    @if ($this->isPreviewCurrent() && $this->previewImageUrl() !== null)
+                        <div class="max-h-48 overflow-auto rounded-lg bg-zinc-100 p-3 dark:bg-zinc-900">
+                            <button type="button" wire:click="showFullSizePreview" class="block w-full cursor-zoom-in"
+                                aria-label="{{ __('Open preview at original size') }}">
+                                <x-content-layout-canvas :src="$this->previewImageUrl()" :width="$this->previewWidth()" :height="$this->previewHeight()" />
+                            </button>
+                        </div>
+                    @else
+                        <flux:text>{{ __('Generate a current preview before saving as new.') }}</flux:text>
+                    @endif
+                    <flux:button type="button" wire:click="preview" x-bind:disabled="imageUploading">
+                        {{ __('Preview') }}
+                    </flux:button>
+                    <form wire:submit="saveAsNew" x-on:submit="navigationApproved = true" class="flex flex-col gap-4">
+                        <flux:input wire:model="newContentName" label="{{ __('New content name') }}" required
+                            maxlength="150" />
+                        <flux:button type="submit" variant="primary"
+                            x-bind:disabled="imageUploading || @js(!$this->isPreviewCurrent() || $previewHasMissingImages)">
+                            {{ __('Save as new content') }}
+                        </flux:button>
+                    </form>
+                @endcan
+
+                <div class="flex flex-wrap justify-end gap-3">
+                    <flux:button variant="outline" wire:click="$set('showConflictDialog', false)">
+                        {{ __('Stay') }}
+                    </flux:button>
+                    <flux:button variant="danger" wire:click="reloadLatest" x-bind:disabled="imageUploading"
+                        wire:confirm="{{ __('Discard your unsaved changes and reload the latest version?') }}">
+                        {{ __('Reload latest') }}
+                    </flux:button>
+                </div>
+            </div>
+        </flux:modal>
+
+        @if ($this->isPreviewCurrent() && $this->previewImageUrl() !== null)
+            <flux:modal name="full-size-preview" :closable="false" class="w-[calc(100vw-2rem)] max-w-6xl">
+                <div class="flex flex-col gap-4">
+                    <flux:heading size="lg">{{ __('Preview at original size') }}</flux:heading>
+                    <div class="max-h-[70dvh] overflow-auto rounded-lg bg-zinc-100 p-3 dark:bg-zinc-900" tabindex="0"
+                        aria-label="{{ __('Full-size preview') }}">
+                        <x-content-layout-canvas :src="$this->previewImageUrl()" :width="$this->previewWidth()" :height="$this->previewHeight()" native-size />
+                    </div>
+                    <div class="flex justify-end">
+                        <flux:modal.close>
+                            <flux:button>{{ __('Close') }}</flux:button>
+                        </flux:modal.close>
+                    </div>
+                </div>
+            </flux:modal>
+        @endif
 
         <flux:modal name="unsaved-navigation" wire:model="showNavigationConfirmation" :dismissible="false"
             :escapable="false" :closable="false" class="md:min-w-md">

@@ -9,7 +9,6 @@ use Illuminate\Http\Request;
 use Illuminate\Session\SessionManager;
 use Livewire\Livewire;
 use PragmaRX\Google2FA\Google2FA;
-use Symfony\Component\HttpKernel\Exception\HttpException;
 
 test('admins and setup users can see and activate elevation', function (array $permissions): void {
     $google2fa = resolve(Google2FA::class);
@@ -121,7 +120,9 @@ test('elevation remains active until both admin and setup permissions are remove
     expect($middleware->handle($request, fn () => response()->noContent())->getStatusCode())->toBe(204);
 
     User::query()->whereKey($user->id)->update(['permission_setup' => false]);
-    expect(fn () => $middleware->handle($request, fn () => response()->noContent()))->toThrow(HttpException::class);
+    $response = $middleware->handle($request, fn () => response()->noContent());
+    expect($response->isRedirect(route('elevation.confirm')))->toBeTrue();
+    expect($session->get('url.intended'))->toBe($request->fullUrl());
     expect($session->has('security.elevation'))->toBeFalse();
 
     Livewire::actingAs($user->fresh())
@@ -223,9 +224,9 @@ test('middleware accepts active elevation and rejects it after expiry', function
 
     $this->travel(30)->minutes();
 
-    expect(fn () => $middleware->handle($request, fn () => response()->noContent()))
-        ->toThrow(HttpException::class);
-
+    $response = $middleware->handle($request, fn () => response()->noContent());
+    expect($response->isRedirect(route('elevation.confirm')))->toBeTrue();
+    expect($session->get('url.intended'))->toBe($request->fullUrl());
     expect($session->has('security.elevation'))->toBeFalse();
 });
 

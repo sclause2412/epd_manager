@@ -25,14 +25,9 @@ final class ContentFactory extends Factory
             'active' => true,
             'base_width' => 800,
             'base_height' => 480,
-            'allowed_width_min' => 800,
-            'allowed_width_max' => 800,
-            'allowed_height_min' => 480,
-            'allowed_height_max' => 480,
             'rotation' => 0,
             'rendering_mode' => 'live',
             'language' => 'en',
-            'dithering' => 'ordered',
         ];
     }
 }

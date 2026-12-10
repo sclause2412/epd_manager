@@ -9,6 +9,8 @@ use App\Models\User;
 use App\Notifications\BaseRenderingFailed;
 use App\Policies\ContentPolicy;
 use App\Services\Rendering\BaseRenderProblems;
+use App\Services\Rendering\FinishedContentRaster;
+use App\Services\Rendering\FinishedRasterizer;
 use App\Services\Rendering\Raster\InterventionRasterPainter;
 use App\Services\Rendering\Raster\RasterPainter;
 use Carbon\CarbonImmutable;
@@ -32,6 +34,7 @@ final class AppServiceProvider extends ServiceProvider
     {
         $this->app->singleton(ImageManagerInterface::class, fn (): ImageManagerInterface => ImageManager::usingDriver(Driver::class));
         $this->app->bind(RasterPainter::class, InterventionRasterPainter::class);
+        $this->app->bind(FinishedRasterizer::class, FinishedContentRaster::class);
     }
 
     /**
@@ -58,7 +61,7 @@ final class AppServiceProvider extends ServiceProvider
     {
         Date::use(CarbonImmutable::class);
         Gate::policy(Content::class, ContentPolicy::class);
-        Gate::define('manage-display-profiles', fn (User $user): bool => $user->is_active && $user->permission_admin);
+        Gate::define('manage-logical-colors', fn (User $user): bool => $user->is_active && $user->permission_admin);
 
         DB::prohibitDestructiveCommands(
             app()->isProduction(),

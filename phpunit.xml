@@ -17,8 +17,10 @@
             <directory>app</directory>
         </include>
         <exclude>
+            <file>app/Console/Commands/BenchmarkDisplayRequestsCommand.php</file>
             <file>app/Console/Commands/FormatCheckCommand.php</file>
             <file>app/Console/Commands/FormatRunCommand.php</file>
+            <file>app/Console/Commands/ResetRenderPerformanceCacheCommand.php</file>
             <file>app/Console/Commands/ResolvesFormatFiles.php</file>
         </exclude>
     </source>

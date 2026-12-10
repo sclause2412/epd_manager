@@ -18,6 +18,35 @@ use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 use Intervention\Image\Interfaces\ImageManagerInterface;
 
+test('rendering a region preserves the corresponding pixels of the complete canvas', function (array $element, array $region): void {
+    $renderer = resolve(ContentLayoutRenderer::class);
+    $painter = resolve(RasterPainter::class);
+    $full = $painter->readBinary($renderer->render([$element], 80, 60, transparent: true));
+
+    $cropped = $painter->readBinary($renderer->render([$element], 80, 60, transparent: true, region: $region));
+
+    [$left, $top, $width, $height] = $region;
+    for ($y = 0; $y < $height; $y++) {
+        for ($x = 0; $x < $width; $x++) {
+            expect($cropped->rgb($x, $y))->toBe($full->rgb($x + $left, $y + $top))
+                ->and($cropped->opacity($x, $y))->toBe($full->opacity($x + $left, $y + $top));
+        }
+    }
+})->with([
+    'rotated shape' => [[
+        'type' => 'shape', 'x' => 33.5, 'y' => 29.5, 'width' => 22, 'height' => 18, 'anchor' => 'center', 'rotation' => 17,
+        'settings' => ['fill_color' => '#FF0000', 'stroke_color' => '#000000', 'stroke_width' => 2],
+    ], [16, 14, 35, 32]],
+    'partially clipped shape' => [[
+        'type' => 'shape', 'x' => -0.5, 'y' => 15.5, 'width' => 16, 'height' => 12, 'anchor' => 'center', 'rotation' => 12,
+        'settings' => ['fill_color' => '#000000', 'stroke_width' => 0],
+    ], [0, 5, 15, 22]],
+    'rotated QR code' => [[
+        'type' => 'qr', 'x' => 40.5, 'y' => 30.5, 'width' => 40, 'height' => 40, 'anchor' => 'center', 'rotation' => 17,
+        'settings' => ['value' => 'region', 'color' => '#000000'],
+    ], [12, 2, 56, 56]],
+]);
+
 test('QR payloads encode each supported type', function (array $settings, string $expected): void {
     expect(QrCodePayload::make($settings))->toBe($expected);
 })->with([
@@ -52,6 +81,58 @@ test('structured QR data is rendered as its encoded payload', function (): void 
     $plain['settings'] = ['value' => 'tel:+43123'];
 
     expect($renderer->render([$structured], 160, 160))->toBe($renderer->render([$plain], 160, 160));
+});
+
+test('indexed image layers preserve transparency when composited', function (): void {
+    $indexed = imagecreate(2, 1);
+    $transparent = imagecolorallocate($indexed, 255, 255, 255);
+    $black = imagecolorallocate($indexed, 0, 0, 0);
+    imagecolortransparent($indexed, $transparent);
+    imagesetpixel($indexed, 0, 0, $black);
+    ob_start();
+    imagepng($indexed);
+    $png = ob_get_clean();
+    $source = Mockery::mock(RasterImage::class);
+    $source->shouldReceive('png')->once()->andReturn($png);
+    $source->shouldReceive('width')->andReturn(2);
+    $source->shouldReceive('height')->andReturn(1);
+    $delegate = resolve(InterventionRasterPainter::class);
+    $painter = Mockery::mock(RasterPainter::class);
+    $painter->shouldReceive('canvas')->andReturnUsing($delegate->canvas(...));
+    $painter->shouldReceive('readBinary')->andReturnUsing(
+        fn (string $bytes): RasterImage => $bytes === $png ? $source : $delegate->readBinary($bytes),
+    );
+    $this->app->instance(RasterPainter::class, $painter);
+    $element = ['type' => 'image', 'width' => 2, 'height' => 1, 'settings' => ['mode' => 'none']];
+
+    $rendered = resolve(ContentLayoutRenderer::class)->render(
+        [$element], 2, 1, resolvedImages: [['image' => $png, 'warning' => null]], transparent: true,
+    );
+
+    $result = $delegate->readBinary($rendered);
+    expect($result->rgb(0, 0))->toBe(0)
+        ->and($result->opacity(0, 0))->toBe(1.0)
+        ->and($result->opacity(1, 0))->toBe(0.0);
+});
+
+test('the QR raster helper scales and positions the encoded code on the requested canvas', function (): void {
+    $element = [
+        'width' => 40, 'height' => 40, 'x' => 10, 'y' => 10,
+        'settings' => ['value' => 'display code'],
+    ];
+
+    $image = resolve(ContentLayoutRenderer::class)->displayQr($element, 60, 60, 120, 120, '#000000', '#FFFFFF');
+    $darkPixels = 0;
+    for ($y = 0; $y < $image->height(); $y++) {
+        for ($x = 0; $x < $image->width(); $x++) {
+            $darkPixels += $image->opacity($x, $y) > 0 && $image->rgb($x, $y) === 0 ? 1 : 0;
+        }
+    }
+
+    expect($image->width())->toBe(120)
+        ->and($image->height())->toBe(120)
+        ->and($darkPixels)->toBeGreaterThan(0)
+        ->and($image->opacity(0, 0))->toBe(0.0);
 });
 
 test('empty QR content leaves underlying elements unchanged', function (): void {
@@ -96,14 +177,16 @@ test('QR codes render with a white quiet zone and the encoded module pattern', f
         'settings' => ['value' => $value],
     ]], $size, $size));
     $totalModules = $matrix->getWidth() + 8;
+    $moduleSize = intdiv($size, $totalModules);
+    $offset = intdiv($size - $moduleSize * $totalModules, 2);
 
     expect($image->colorAt(0, 0)->toHex())->toBe('ffffff')
         ->and($image->colorAt($size - 1, $size - 1)->toHex())->toBe('ffffff');
 
     for ($y = 0; $y < $matrix->getHeight(); $y++) {
         for ($x = 0; $x < $matrix->getWidth(); $x++) {
-            $pixelX = intdiv((2 * ($x + 4) + 1) * $size, 2 * $totalModules);
-            $pixelY = intdiv((2 * ($y + 4) + 1) * $size, 2 * $totalModules);
+            $pixelX = $offset + ($x + 4) * $moduleSize + intdiv($moduleSize, 2);
+            $pixelY = $offset + ($y + 4) * $moduleSize + intdiv($moduleSize, 2);
             $expected = $matrix->get($x, $y) === 1 ? '000000' : 'ffffff';
 
             expect($image->colorAt($pixelX, $pixelY)->toHex())->toBe($expected);
@@ -747,6 +830,11 @@ test('content previews use the bound raster painter', function (): void {
             return $this->delegate->canvas($width, $height, $transparent);
         }
 
+        public function checkerboard(int $width, int $height, string $color): RasterImage
+        {
+            return $this->delegate->checkerboard($width, $height, $color);
+        }
+
         public function readPng(string $path): RasterImage
         {
             return $this->delegate->readPng($path);
@@ -814,6 +902,24 @@ test('content previews use the bound raster painter', function (): void {
     expect($image->colorAt(5, 5)->toHex())->toBe('ff0000');
     resolve(ContentImages::class)->normalize($png, 10, 10);
     expect($painter->inspections)->toBe(1);
+});
+
+test('checkerboard raster covers small and odd-sized images', function (int $width, int $height): void {
+    $image = resolve(RasterPainter::class)->checkerboard($width, $height, '#123456');
+
+    for ($y = 0; $y < $height; $y++) {
+        for ($x = 0; $x < $width; $x++) {
+            expect($image->rgb($x, $y))->toBe(($x + $y) % 2 === 0 ? 0x123456 : 0xFFFFFF);
+        }
+    }
+})->with([[1, 1], [1, 5], [5, 1], [2, 2], [2, 3], [3, 2], [5, 5]]);
+
+test('checkerboard raster preserves its pattern across larger uneven dimensions', function (): void {
+    $image = resolve(RasterPainter::class)->checkerboard(257, 513, '#123456');
+
+    foreach ([[0, 0], [1, 0], [127, 128], [128, 128], [255, 511], [256, 512]] as [$x, $y]) {
+        expect($image->rgb($x, $y))->toBe(($x + $y) % 2 === 0 ? 0x123456 : 0xFFFFFF);
+    }
 });
 
 test('shapes render transparent, solid and linear gradient fills over existing content', function (): void {

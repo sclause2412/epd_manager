@@ -7,6 +7,7 @@ namespace App\Jobs;
 use App\Exceptions\BaseRenderSizeExceeded;
 use App\Exceptions\DisplayDimensionsIncompatible;
 use App\Exceptions\DisplayRenderSizeExceeded;
+use App\Exceptions\FinishedRenderFailed;
 use App\Models\Content;
 use App\Services\Display\DisplayVariantCache;
 use App\Services\Rendering\BaseRenderProblems;
@@ -65,13 +66,15 @@ final class RenderDisplayVariant implements ShouldQueue
             return;
         }
         try {
-            $cache->generate($content, $this->width, $this->height, $this->names, $this->colors, $this->version);
+            $cache->generate($content, $this->width, $this->height, $this->names, $this->colors, $this->version, allowFallback: false);
         } catch (DisplayDimensionsIncompatible $exception) {
             Log::info('Display rendering retry no longer matches content dimensions.', ['content_id' => $this->contentId]);
 
             return;
-        } catch (BaseRenderSizeExceeded $exception) {
-            $problems->record($this->contentId, true, $this->attempts());
+        } catch (FinishedRenderFailed $exception) {
+            if ($exception->getPrevious() instanceof BaseRenderSizeExceeded) {
+                $problems->record($this->contentId, true, $this->attempts());
+            }
             throw $exception;
         } catch (DisplayRenderSizeExceeded $exception) {
             $problems->recordVariant($this->contentId, $this->uniqueId(), true, $this->attempts());
@@ -86,8 +89,8 @@ final class RenderDisplayVariant implements ShouldQueue
     public function failed(?Throwable $exception): void
     {
         $problems = resolve(BaseRenderProblems::class);
-        if ($exception instanceof BaseRenderSizeExceeded) {
-            $problems->record($this->contentId, true, $this->attempts());
+        if ($exception instanceof FinishedRenderFailed) {
+            $problems->record($this->contentId, $exception->getPrevious() instanceof BaseRenderSizeExceeded, $this->attempts());
 
             return;
         }

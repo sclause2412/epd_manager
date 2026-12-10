@@ -10,18 +10,20 @@ return new class extends Migration
 {
     public function up(): void
     {
-        if (! Schema::hasTable('display_api_keys')) {
-            Schema::create('display_api_keys', function (Blueprint $table) {
-                $table->ulid('id')->primary();
-                $table->string('name');
-                $table->text('description')->nullable();
-                $table->text('encrypted_key');
-                $table->char('key_hash', 64)->unique();
-                $table->boolean('active')->default(true);
-                $table->timestamp('last_successful_use_at')->nullable();
-                $table->timestamps();
-            });
-        }
+        Schema::create('display_api_keys', function (Blueprint $table): void {
+            $table->ulid('id')->primary();
+            $table->string('name');
+            $table->text('description')->nullable();
+            $table->text('encrypted_key');
+            $table->char('key_hash', 64)->unique();
+            $table->boolean('active')->default(true);
+            $table->timestamp('last_successful_use_at')->nullable();
+            $table->timestamp('last_failed_use_at')->nullable();
+            $table->foreignUlid('replacement_key_id')->nullable()->unique()
+                ->constrained('display_api_keys')->nullOnDelete();
+            $table->timestamp('rotation_expires_at')->nullable();
+            $table->timestamps();
+        });
     }
 
     /**
